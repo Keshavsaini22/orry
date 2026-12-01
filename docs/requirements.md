@@ -3,8 +3,8 @@
 ## Autonomous AI Software Engineer
 
 **Document status:** Approved product requirements baseline (architecture choices remain separately documented)\
-**Version:** 2.1\
-**Date:** 2026-11-26\
+**Version:** 2.2\
+**Date:** 2026-12-01\
 **Document purpose:** This document defines the functional and
 non-functional requirements for an autonomous software engineering
 agent. It is intended to be kept in the repository and used as the
@@ -1012,71 +1012,7 @@ Given a recoverable interruption:
 ------------------------------------------------------------------------
 
 ## 12. MVP implementation plan
-
-Build a working vertical slice before implementing every advanced
-capability.
-
-### Milestone 1 --- Issue to investigation
-
--   Asana integration.
--   Issue normalization.
--   Repository access.
--   Isolated workspace.
--   Codebase exploration.
--   Evidence-backed investigation report.
-
-**Exit criterion:** Given an issue, the agent can explain which code
-paths may be relevant and why, with references to actual repository
-evidence.
-
-### Milestone 2 --- Reproduction and root-cause analysis
-
--   Controlled environment setup.
--   Test and command execution.
--   Reproduction attempts.
--   Hypothesis generation and validation.
--   Failing regression test where feasible.
-
-**Exit criterion:** The agent can demonstrate a reported defect or
-clearly report why it could not reproduce it.
-
-### Milestone 3 --- Fix implementation
-
--   Solution plan.
--   Work branch creation.
--   Code modification.
--   Test creation/update.
--   Bounded implementation retry.
-
-**Exit criterion:** The agent can implement a focused fix for a
-supported root cause and preserve a reviewable diff.
-
-### Milestone 4 --- Verification and MR
-
--   Test/lint/type/build execution.
--   Self-review.
--   Git push.
--   MR creation.
--   Asana update.
-
-**Exit criterion:** A verified change can be submitted for human review
-without automatic merge.
-
-### Milestone 5 --- Fallback research and resilience
-
--   Research workflow.
--   Structured fallback report.
--   Asana report publication.
--   Checkpoint/resume.
--   Observability, cost limits, and operational hardening.
-
-**Exit criterion:** When the agent cannot safely fix an issue, it still
-delivers an actionable report and stops safely.
-
-The fallback report itself is a core requirement and should be developed
-before the system is considered a complete MVP.
-
-------------------------------------------------------------------------
+Phase 1: CLI-driven internal pilot with approved repositories, isolated execution, evidence-backed investigation, reproduction, candidate patch, independent verification and review, useful fallback, persistent checkpoints and manual recovery. No automatic publication. Phase 2: durable scheduling and automatic recovery. Phase 3: browser reproduction. Phase 4: Asana ingestion, RabbitMQ, GitLab MR publication and human approval integration. Phase 5: evidence-driven intelligence improvements. Phase 6: broader rollout and scaling. Security, evaluation and operational readiness apply from Phase 1. Detailed implementation sequence belongs in architecture.md and phase-1-lld.md.
 
 ## 13. Architecture baseline and open decisions
 
@@ -1324,7 +1260,7 @@ This document is the **final product-requirements baseline for starting architec
 
 **Architecture baseline:** See `architecture.md` v1.0 for finalized HLD choices and remaining validation decisions. Exact hosting, production isolation, secret-store selection, model selection, sizing and retention require validation before production rollout.
 
-**Implementation instruction:** Build and benchmark a local Bug Investigation Engine (including browser reproduction) before adding broad platform infrastructure. Preserve the original FR-001–FR-083, NFR-001–NFR-024 and AC-001–AC-007, and implement the additional v2.1 requirements in Sections 15–17.
+**Implementation instruction:** Preserve existing functional, non-functional and acceptance requirements; use the phased delivery plan in Section 12. Browser support follows the initial backend pilot.
 
 
 ## 19. GitLab integration requirements (v2.1)
@@ -1342,3 +1278,21 @@ This document is the **final product-requirements baseline for starting architec
 **AC-019:** Given revoked access, a protected target branch, or an unapproved GitLab host, the publisher must not bypass restrictions; it records the blocked operation and preserves authorized evidence.
 
 **AC-020:** Given a failed or pending GitLab pipeline after local verification, the system reports the actual CI status and never merges or claims remote verification passed.
+
+## 19. Internal company pilot requirements (v2.2)
+These additions supplement existing requirements and supersede conflicting phase sequencing. The full product scope remains unchanged. Architecture decisions are maintained in the HLD and LLD, not mandated as product requirements.
+
+| ID | Requirement | Acceptance evidence |
+|---|---|---|
+| PILOT-01 | Only explicitly authorized repositories, operators and execution profiles may be used. | Denied unauthorized repo and path tests. |
+| PILOT-02 | Proprietary source may be sent only to a company-approved model under approved retention, training, region and access policies. | Documented security and repository-owner approval. |
+| PILOT-03 | Execution must be isolated from production and trusted credentials; use synthetic test data and restricted egress. | Runner isolation and credential/network tests. |
+| PILOT-04 | Investigation, implementation and independent review responsibilities must be separately auditable; review cannot override mandatory verification. | Role permission tests, structured review findings, blocked candidate tests. |
+| PILOT-05 | Approved versioned company engineering guidance may be supplied as context; guidance cannot grant permissions. | Skill provenance, scope and injection tests. |
+| PILOT-06 | Persist run progress and evidence; support safe operator-driven recovery after interruption without repeating uncontrolled effects. | Crash/resume, artifact integrity and orphan cleanup tests. |
+| PILOT-07 | Export a candidate patch or evidence-backed report; no push, MR, merge or deploy in Phase 1. | End-to-end outcome and publication denial tests. |
+| PILOT-08 | Enforce time/resource/model budgets and provide cancellation, audit, retention and backup/restore procedures. | Budget, cancellation and restore drills. |
+| PILOT-09 | Evaluate against historical bugs with independent hidden tests; report false success, regression, role-level quality, cost and duration. | Benchmark report and company-agreed rollout thresholds. |
+| PILOT-10 | Human review is required for every candidate before adoption; no unresolved critical security findings before pilot use. | Operator runbook and signed rollout approval. |
+
+Phase 1 engine outcome VERIFIED_CANDIDATE means required checks and independent review passed for an exact candidate; it does not mean merged, deployed or proven correct. RESEARCH_COMPLETED, NEEDS_HUMAN_INPUT, BLOCKED, FAILED and CANCELLED remain distinct. Only the later publisher can report FIXED_MR_CREATED. Inconclusive reproduction or review cannot produce a verified candidate. Company approval, model selection, retention and benchmark thresholds remain open until confirmed.

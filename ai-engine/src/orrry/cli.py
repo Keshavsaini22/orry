@@ -1,0 +1,174 @@
+"""Operator CLI for Orrry Phase 1.
+
+Exit codes:
+  0   Command succeeded.
+  2   Validation, schema, or configuration error.
+  3   Subcommand depends on a later milestone (persistence/runner not wired yet).
+  130 Interrupted by operator.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TextIO
+
+from pydantic import ValidationError
+
+from orrry.config import ConfigError, EngineConfig, load_engine_config, load_repository_profile
+from orrry.logging import configure_logging
+from orrry.models import RunRequest, validate_safe_identifier
+
+EXIT_OK = 0
+EXIT_VALIDATION_ERROR = 2
+EXIT_NOT_IMPLEMENTED = 3
+EXIT_INTERRUPTED = 130
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the top-level CLI parser."""
+    parser = argparse.ArgumentParser(
+        prog="orrry",
+        description="Orrry Phase 1 internal bug-investigation CLI.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to trusted engine YAML configuration file.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    validate_cmd = subparsers.add_parser(
+        "validate",
+        help="Validate engine config, run request JSON, and repository profile.",
+    )
+    validate_cmd.add_argument(
+        "--request",
+        type=Path,
+        required=True,
+        help="Path to RunRequest JSON file.",
+    )
+
+    run_cmd = subparsers.add_parser(
+        "run",
+        help="Execute an investigation run for a validated request.",
+    )
+    run_cmd.add_argument(
+        "--request",
+        type=Path,
+        required=True,
+        help="Path to RunRequest JSON file.",
+    )
+
+    for name, help_text in (
+        ("resume", "Resume an interrupted run from its last valid checkpoint."),
+        ("status", "Show persisted status and summary for a run."),
+        ("abandon", "Clean up an interrupted run and release orphaned resources."),
+    ):
+        sub = subparsers.add_parser(name, help=help_text)
+        sub.add_argument(
+            "--run-id",
+            required=True,
+            help="Identifier of the target run.",
+        )
+
+    return parser
+
+
+def _load_request(request_path: Path) -> RunRequest:
+    resolved = request_path.resolve()
+    if not resolved.is_file():
+        raise ConfigError(f"Request file not found: {request_path}")
+    try:
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Malformed JSON in request file {request_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError("RunRequest JSON root must be an object")
+    try:
+        return RunRequest.model_validate(raw)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid RunRequest: {exc}") from exc
+
+
+def _handle_validate(
+    config: EngineConfig,
+    request_path: Path,
+    stdout: TextIO,
+) -> int:
+    logger = configure_logging(
+        level=config.log_level,
+        log_format=config.log_format,
+        secrets=config.collect_secret_values(),
+    )
+    request = _load_request(request_path)
+    profile, profile_hash = load_repository_profile(config.profiles_dir, request.repository_id)
+    request_hash = request.canonical_hash()
+
+    logger.info(
+        "Validated run request and repository profile",
+        extra={"run_id": request.run_id, "stage": "validate"},
+    )
+    summary = {
+        "status": "valid",
+        "run_id": request.run_id,
+        "issue_id": request.issue.id,
+        "repository_id": profile.repository_id,
+        "base_branch": profile.base_branch,
+        "request_hash": request_hash,
+        "profile_hash": profile_hash,
+        "checks_configured": [c.name for c in profile.checks],
+        "model_configured": (
+            config.model.provider is not None and config.model.model_name is not None
+        ),
+    }
+    stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return EXIT_OK
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """CLI entrypoint returning a documented process exit code."""
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    parser = build_parser()
+
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else EXIT_VALIDATION_ERROR
+        return code
+
+    try:
+        config = load_engine_config(args.config)
+        if args.command == "validate":
+            return _handle_validate(config, args.request, out)
+
+        if args.command == "run":
+            _load_request(args.request)
+        elif args.command in ("resume", "status", "abandon"):
+            validate_safe_identifier(args.run_id, "run_id")
+
+        err.write(
+            f"Command '{args.command}' is not available yet: "
+            "persistence and execution runner milestones are not implemented.\n"
+        )
+        return EXIT_NOT_IMPLEMENTED
+    except (ConfigError, ValueError) as exc:
+        err.write(f"Validation error: {exc}\n")
+        return EXIT_VALIDATION_ERROR
+    except KeyboardInterrupt:
+        err.write("Interrupted by operator.\n")
+        return EXIT_INTERRUPTED
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,8 +1,8 @@
 # Autonomous AI Software Engineer — High-Level Design
 
-**Version:** 1.0 | **Date:** 2026-11-26 | **Status:** Architecture baseline; implementation and security validation pending
+**Version:** 1.1 | **Date:** 2026-12-01 | **Status:** Architecture baseline; implementation and security validation pending
 
-**Companion:** `requirements.md` (SRS). This document defines how the product is organized, not a claim of implemented capabilities. Detailed schemas, APIs and algorithms belong in LLD.
+**Companion:** `requirements.md` (SRS v2.2); `phase-1-lld.md` (v3.0). This document defines how the product is organized, not a claim of implemented capabilities. Detailed schemas, APIs and algorithms belong in LLD.
 
 ## 1. Goals and constraints
 
@@ -42,7 +42,7 @@ Backend, agent and checkpoint stores can share one PostgreSQL instance with sepa
 | Control plane | Node.js, Express, TypeScript, Zod |
 | Backend persistence | Prisma and Prisma migrations |
 | AI engine | Python, LangGraph, LangChain, Pydantic |
-| Agent persistence | SQLAlchemy, Psycopg, Alembic |
+| Agent persistence | psycopg 3, numbered SQL migrations |
 | Database | PostgreSQL; optional pgvector later |
 | Broker | One RabbitMQ instance; AMQP 0-9-1 |
 | Broker clients | amqplib (Node), aio-pika (Python) |
@@ -111,33 +111,30 @@ Each claim records owner, lease expiry, attempt and fencing generation. Heartbea
 Approval waits release worker capacity. Resume only after an authorized decision is durably recorded. Cancellation is cooperative, with bounded tool timeouts and forced sandbox termination when necessary. Reassignment alone does not cancel; revalidate permissions before writes.
 
 ## 7. Agent architecture
-
-Hybrid LangGraph parent workflow with controlled transitions and autonomous investigation/implementation subgraphs. Start with a shared capable LLM; specialized models and delegated agents are optional optimizations. Deep Agents are not the top-level orchestrator.
-
+Hybrid LangGraph parent graph with three specialized sequential agents: investigation (diagnose/reproduce), implementation (plan/fix), and independent read-only review (challenge candidate). All use a shared LangChain factory and initially the same approved model, with separate contexts, prompts, permissions and typed outputs. No autonomous supervisor, separate agent services or agent messaging.
 ```mermaid
 flowchart TD
-    I[Initialize and pin base] --> A[Analyze issue]
-    A --> B[Investigate: explore, hypothesize, reproduce]
-    B --> C{Evidence sufficient?}
-    C -->|Retry within budget| B
-    C -->|Yes| D[Plan minimal fix]
-    D --> E[Implement and add tests]
-    E --> F[Verify independently]
-    F -->|Retry within budget| E
-    F -->|Pass| G[Reconcile latest upstream and reverify]
-    G --> H[Structured result]
-    C -->|Exhausted| R[Research or request input]
-    F -->|Exhausted| R
-    R --> H
+ I[Initialize pinned base and skills] --> A[Investigation agent]
+ A --> E{Evidence gate}
+ E -->|Pass| B[Implementation agent]
+ E -->|Retry| A
+ E -->|Exhausted| R[Fallback report]
+ B --> V[Deterministic verification]
+ V -->|Pass| C[Review agent]
+ V -->|Retry| B
+ V -->|Exhausted| R
+ C -->|No blockers| F[Verified candidate]
+ C -->|Retry| B
+ C -->|Exhausted| R
+ F --> P[Later trusted publisher reconciles upstream and reverifies]
 ```
+All retries share a persistent budget. Missing input, cancellation and blocked routes apply throughout. Independent verification runs frozen baseline/candidate reproduction and required checks; review cannot override failures. Any changed candidate requires fresh verification and review. Fallback uses structured findings, optionally summarized by a bounded model call. Skills are approved versioned Markdown selected by repository profile; no dynamic discovery initially. Agent tools cannot grant themselves authority.
 
-Initialization validates configuration, records pinned commit and provisions workspace. Issue analysis extracts expected/actual behavior, acceptance criteria and missing information. Investigation ranks hypotheses, searches code and runs targeted experiments. Planning defines scope, risks and test strategy. Implementation edits only isolated workspace. Verification runs actual checks and reviews diff; an LLM cannot override mandatory failures. Research returns facts, uncertainty, alternatives and next experiments. Human input can interrupt any stage. Upstream conflicts or already-fixed bugs produce a report rather than speculative changes.
-
-Graph state includes run ID, issue snapshot, base SHA, sandbox ID, hypotheses/evidence references, reproduction status, plan, patch reference, verification results, budgets and pending approval. Use stable thread ID = run ID. Checkpoint at durable graph boundaries; unfinished nodes may rerun. Use idempotent tools and persist work artifacts before advancing checkpoints. Do not promise exact instruction-level resume. Pin graph/schema version per run; migrate or explicitly restart incompatible checkpoints.
+Use PostgreSQL checkpoints from Phase 1, thread_id=run_id, stage-boundary recovery with immutable artifacts and pinned versions. Manual resume restarts unfinished stages safely; automatic job recovery and leases/fencing arrive in Phase 2. Parallel delegated investigation, model routing and Deep Agents are optional future experiments justified by benchmarks.
 
 ## 8. Tool architecture and MCP
 
-Registry exposes typed tool schemas and capabilities. Gateway independently enforces authorization, input validation, path scope, network policy, timeouts, quotas and audit. Direct Python tools first; MCP client adapters implement the same contract. MCP is a tool protocol, not the queue, scheduler or security boundary.
+Native LangChain typed tools with a small static role-specific set initially; a shared policy wrapper independently enforces authorization, input validation, path scope, network policy, timeouts, quotas and audit. Direct Python tools first; MCP client adapters implement the same contract. MCP is a tool protocol, not the queue, scheduler or security boundary.
 
 Tools: filesystem read/search/edit, Git history/diff, controlled terminal, application lifecycle, test runner, test DB queries/seeding, Playwright browser/DOM/network/screenshots, approved research and artifact persistence. Expose only tools needed by the current node. Research tools cannot modify repository code. Publishing tools are trusted backend operations, not unrestricted LLM tools. Validate MCP server identity, tool schemas and permissions; no arbitrary server installation.
 
@@ -162,12 +159,12 @@ Normal MR requires sufficient reproduction evidence and mandatory local checks. 
 | Owner | Data |
 |---|---|
 | Backend / Prisma | User, integration, repository profile, run projection, approval, publication, outbox/inbox |
-| Agent / SQLAlchemy | Jobs, leases, findings, tool executions, verification, artifact metadata, outbox/inbox |
+| Agent / psycopg | Jobs, leases, findings, tool executions, verification, artifact metadata, outbox/inbox |
 | LangGraph | Checkpoint tables and thread state |
 | Artifact store | Logs, traces, screenshots, patches, fixtures, reports |
 | Sandbox | Working tree and disposable test state |
 
-Separate schemas/roles or databases on one PostgreSQL instance. Prisma migrations own backend tables; Alembic owns agent tables; LangGraph setup owns checkpoint tables. Verify checkpointer schema configuration with selected library version; separate database is acceptable if needed. Avoid cross-service writes and shared ORM migration ownership. Backend run projection is updated by versioned agent events; agent job state is authoritative for execution. No distributed transaction between services.
+Separate schemas/roles or databases on one PostgreSQL instance. Prisma migrations own backend tables; Numbered SQL migrations own agent tables; LangGraph setup owns checkpoint tables. Verify checkpointer schema configuration with selected library version; separate database is acceptable if needed. Avoid cross-service writes and shared ORM migration ownership. Backend run projection is updated by versioned agent events; agent job state is authoritative for execution. No distributed transaction between services.
 
 Start code retrieval with ripgrep, file navigation, Git history and targeted reads. Add Tree-sitter and language-specific symbol/reference tools when needed. Optional pgvector semantic search supplements exact retrieval, not replaces it. Index by repository and commit; invalidate stale indexes. Context builder enforces token budgets and source references. Long-term memory stores validated or human-approved historical findings; never treat past findings as proof of current root cause.
 
@@ -179,7 +176,7 @@ Asana: OAuth or explicitly authorized connection, webhook handshake/signature va
 
 GitLab: configurable approved instance URL and project ID/path; scoped token/OAuth, validate branch and access. Trusted checkout/publisher handles credentials outside sandbox. Agent produces patch/commit bundle and evidence tied to base SHA. Publisher validates artifact integrity, authorization, final target SHA and verification gate, then pushes deterministic source branch and creates/reconciles MR via GitLab API. If target changes again, return for reconciliation rather than publishing stale verified claims. GitBeaker is the recommended SDK; Git CLI handles Git operations. Monitor pipeline by commit/MR and update Asana honestly. Never bypass protected branch or CI policy; account for CI execution of agent-authored code and restrict pipeline secrets.
 
-Provider interfaces: IssueProvider, RepositoryProvider (generic ChangeRequest), ArtifactStore, SandboxProvider, ToolProvider, LLMProvider, CodeRetriever, MemoryStore, VerificationStrategy. Implement Asana and GitLab first; do not build unused providers. Generic change request maps to MR for GitLab, PR for future GitHub.
+Introduce provider interfaces only at real substitution or testing boundaries. Implement Asana and GitLab first; do not build unused providers. Generic change request maps to MR for GitLab, PR for future GitHub.
 
 ## 13. Result contract and lifecycle
 
@@ -197,29 +194,31 @@ Use scoped credentials, short-lived where supported, encrypted storage and secre
 
 Correlate run_id, issue_id, trace_id, worker_id, sandbox_id, tool_call_id. Structured logs, OpenTelemetry spans, queue lag, pending/running jobs, lease expiry, retries, sandbox resources, LLM tokens/cost, duration and publication status. Optional LangSmith only with approved redaction and data handling. Alert on stalled jobs, outbox lag, DLQ and repeated failures.
 
-Provisional defaults: 2 concurrent runs, 60-minute active execution budget, 10 hypotheses, 3 fix attempts, 150 tool calls, USD 5 model budget. These are starting recommendations, not measured limits. Persist budget consumption across retries; pause for approval without holding a worker. Enforce hard time/resource ceilings and conservative cost estimates.
+Provisional defaults: 1 concurrent run in Phase 1; 2 in Phase 2, 60-minute active execution budget, 10 hypotheses, 3 fix attempts, 150 tool calls, USD 5 model budget. These are starting recommendations, not measured limits. Persist budget consumption across retries; pause for approval without holding a worker. Enforce hard time/resource ceilings and conservative cost estimates.
 
 Benchmark 10–20 historical bugs at pre-fix commits with original solution hidden and independent acceptance tests. Measure reproduction rate, root-cause accuracy, independently verified fix rate, regressions, false-success rate, fallback usefulness, cost/time and recovery success. Test crash windows, duplicate messages, lease takeover, lost sandbox, upstream movement, prompt injection, revoked access and ambiguous MR responses. No production-readiness claim before evidence.
 
 ## 16. Deployment and scaling
 
-Local Compose: Express, Python service, RabbitMQ, PostgreSQL, persistent artifacts; sandbox manager provisions separate run environments. Local trusted pilot may share a machine; real deployment separates execution host from control plane. Configure TLS, secrets, health/readiness checks, graceful shutdown, persistent volumes, database backups and restore tests. Expose only required ingress (Asana webhook and authenticated API). Keep broker/database private.
+Local Compose: Express, Python service, RabbitMQ, PostgreSQL, persistent artifacts; sandbox manager provisions separate run environments. Local synthetic development may share a machine; internal company pilot requires a dedicated approved execution runner separated from trusted control services and production. Configure TLS, secrets, health/readiness checks, graceful shutdown, persistent volumes, database backups and restore tests. Expose only required ingress (Asana webhook and authenticated API). Keep broker/database private.
 
 Scale workers and execution hosts independently; enforce global resource quotas and lease ownership. Later use managed PostgreSQL/broker/object storage and distributed sandbox scheduling. Kubernetes only if operational scale warrants it. Single RabbitMQ instance is a pilot choice, not high availability; broker redundancy and disaster recovery require explicit production design.
 
 ## 17. Implementation sequence
-
-1. Local Python investigation engine: direct tools, sandbox, backend reproduction, verification, structured result and benchmark.
-2. Durable execution: checkpoints, persistent workspaces, jobs, leases, bounded concurrency and recovery tests.
+1. Internal Python pilot: CLI, PostgreSQL run records and checkpoints, manual resume, private artifacts, dedicated runner, three specialized agents, approved skills, independent verification, review and benchmark. See Phase 1 LLD v3.0.
+2. Durable distributed execution: jobs, leases/fencing, bounded concurrency, automatic recovery, outbox/inbox and recovery tests.
 3. Browser support: Playwright, UI evidence and regression tests.
-4. End-to-end automation: Express/Prisma, Asana, RabbitMQ, outbox/inbox, GitLab publishing, approvals and CI tracking.
-5. Intelligence improvements: structural retrieval, MCP, semantic memory, model routing or specialized agents only when evaluation justifies them.
-6. Production hardening: stronger isolation, observability, security, backup/restore, resource tuning and operational tests. Basic safety and evaluation begin in phase 1.
+4. End-to-end automation: Express/Prisma, Asana, RabbitMQ, GitLab publishing, approvals and CI tracking.
+5. Intelligence improvements: approved MCP integrations, parallel subagents, structural retrieval, semantic memory or model routing only when justified by evaluation.
+6. Broader rollout: scaling, operational SLOs and stronger isolation as required. Security, backups, incident controls and evaluation are mandatory from the internal pilot, not deferred to Phase 6.
 
 ## 18. Decision register and remaining work
 
 Finalized baseline: Express/TypeScript + Prisma, Python/LangGraph/LangChain, shared PostgreSQL with distinct ownership, one RabbitMQ broker, amqplib/aio-pika, durable scheduler, GitLab MRs, Asana, Docker/Playwright, hybrid graph, tool gateway and optional MCP, no automatic merge/deploy.
 
-Recommended but not yet validated: GitBeaker, SQLAlchemy/Psycopg/Alembic, exact exchange and event names, two-worker default, execution budgets, telemetry libraries, initial filesystem artifacts and authenticated approval API. Confirm library versions and compatibility in implementation. Open: LLM provider/model, approved research sources, production sandbox provider, hosting/sizing, secret store, retention, operational SLOs and approval UX.
+Recommended but not yet validated: GitBeaker, psycopg and numbered SQL migrations, exact exchange and event names, two-worker default, execution budgets, telemetry libraries, initial filesystem artifacts and authenticated approval API. Confirm library versions and compatibility in implementation. Open: LLM provider/model, approved research sources, production sandbox provider, hosting/sizing, secret store, retention, operational SLOs and approval UX.
 
-LLD next: repository layout, Prisma/SQLAlchemy schemas and migrations, API/event JSON schemas, state machines, atomic claim/fencing algorithms, outbox/inbox relay, graph state and interrupt semantics, sandbox/tool interfaces, artifact manifest, GitLab reconciliation, threat model and acceptance-test mapping. Do not silently change HLD decisions; record material changes and reasons.
+LLD next: repository layout, Prisma and agent SQL schemas and migrations, API/event JSON schemas, state machines, atomic claim/fencing algorithms, outbox/inbox relay, graph state and interrupt semantics, sandbox/tool interfaces, artifact manifest, GitLab reconciliation, threat model and acceptance-test mapping. Do not silently change HLD decisions; record material changes and reasons.
+
+## 19. Phase 1 operational boundary
+The full-system diagrams describe the target architecture, not Phase 1 deployment. Phase 1 is one synchronous CLI-driven Python application, trusted PostgreSQL and private artifact volume, plus a dedicated execution runner. No broker, HTTP service or MR publication. Use an exclusive session lock and orphan reconciliation before resume; no automatic takeover. Company-approved LLM data handling, source access, retention and runner policy are release gates. Compare agent roles and single-agent baseline; do not assume specialization improves every case.
