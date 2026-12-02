@@ -237,6 +237,7 @@ class EngineConfig(StrictModel):
     artifacts_dir: Path = Path("var/artifacts")
     profiles_dir: Path = Path("profiles")
     skills_dir: Path = Path("skills")
+    migrations_dir: Path = Path("migrations")
     model: ModelConfig = Field(default_factory=ModelConfig)
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
@@ -293,6 +294,8 @@ def load_engine_config(
         env_overrides["profiles_dir"] = env["ORRRY_PROFILES_DIR"]
     if "ORRRY_SKILLS_DIR" in env:
         env_overrides["skills_dir"] = env["ORRRY_SKILLS_DIR"]
+    if "ORRRY_MIGRATIONS_DIR" in env:
+        env_overrides["migrations_dir"] = env["ORRRY_MIGRATIONS_DIR"]
     if "ORRRY_LOG_LEVEL" in env:
         env_overrides["log_level"] = env["ORRRY_LOG_LEVEL"]
     if "ORRRY_LOG_FORMAT" in env:

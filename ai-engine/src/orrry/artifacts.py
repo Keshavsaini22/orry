@@ -1,0 +1,177 @@
+"""Private content-addressed artifact storage with atomic writes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from orrry.models import ArtifactRef, validate_relative_path, validate_safe_identifier
+
+
+class ArtifactError(RuntimeError):
+    """Raised on invalid artifact paths, symlink escapes, or integrity mismatches."""
+
+
+def _ensure_no_symlinks(root: Path, relative_parts: tuple[str, ...]) -> None:
+    if root.is_symlink():
+        raise ArtifactError(f"Artifact root must not be a symlink: {root}")
+    current = root
+    for part in relative_parts:
+        current = current / part
+        if current.is_symlink():
+            raise ArtifactError(f"Artifact path must not traverse a symlink: {current}")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class ArtifactStore:
+    """Private filesystem artifact store scoped per run_id."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self._root = root_dir.resolve()
+        self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self._root, 0o700)
+
+    @property
+    def root_dir(self) -> Path:
+        return self._root
+
+    def run_dir(self, run_id: str) -> Path:
+        safe_run = validate_safe_identifier(run_id, "run_id")
+        _ensure_no_symlinks(self._root, (safe_run,))
+        path = self._root / safe_run
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path, 0o700)
+        return path
+
+    def resolve_artifact_path(self, run_id: str, relative_path: str) -> Path:
+        safe_rel = validate_relative_path(relative_path, "relative_path")
+        base = self.run_dir(run_id)
+        parts = tuple(safe_rel.split("/"))
+        _ensure_no_symlinks(base, parts)
+        target = (base / safe_rel).resolve()
+        if not target.is_relative_to(base.resolve()):
+            raise ArtifactError(f"Artifact path escaped run directory: {relative_path}")
+        return target
+
+    def write_bytes(
+        self,
+        run_id: str,
+        *,
+        artifact_id: str,
+        kind: str,
+        relative_path: str,
+        data: bytes,
+        allow_overwrite: bool = False,
+    ) -> ArtifactRef:
+        """Atomically persist artifact bytes and return a verified ArtifactRef."""
+        safe_id = validate_safe_identifier(artifact_id, "artifact_id")
+        safe_kind = validate_safe_identifier(kind, "kind")
+        target = self.resolve_artifact_path(run_id, relative_path)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        digest = _sha256_bytes(data)
+        size = len(data)
+
+        if target.exists():
+            if not target.is_file():
+                raise ArtifactError(f"Artifact target exists and is not a regular file: {target}")
+            existing = target.read_bytes()
+            if _sha256_bytes(existing) == digest and len(existing) == size:
+                return ArtifactRef(
+                    artifact_id=safe_id,
+                    kind=safe_kind,
+                    relative_path=relative_path,
+                    sha256=digest,
+                    size_bytes=size,
+                )
+            if not allow_overwrite:
+                raise ArtifactError(
+                    f"Immutable artifact conflict at {relative_path!r}: different content exists"
+                )
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=".tmp-",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+        return ArtifactRef(
+            artifact_id=safe_id,
+            kind=safe_kind,
+            relative_path=relative_path,
+            sha256=digest,
+            size_bytes=size,
+        )
+
+    def write_text(
+        self,
+        run_id: str,
+        *,
+        artifact_id: str,
+        kind: str,
+        relative_path: str,
+        text: str,
+        allow_overwrite: bool = False,
+    ) -> ArtifactRef:
+        return self.write_bytes(
+            run_id,
+            artifact_id=artifact_id,
+            kind=kind,
+            relative_path=relative_path,
+            data=text.encode("utf-8"),
+            allow_overwrite=allow_overwrite,
+        )
+
+    def write_json(
+        self,
+        run_id: str,
+        *,
+        artifact_id: str,
+        kind: str,
+        relative_path: str,
+        payload: dict[str, Any],
+        allow_overwrite: bool = False,
+    ) -> ArtifactRef:
+        encoded = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        return self.write_text(
+            run_id,
+            artifact_id=artifact_id,
+            kind=kind,
+            relative_path=relative_path,
+            text=encoded,
+            allow_overwrite=allow_overwrite,
+        )
+
+    def read_bytes(self, run_id: str, relative_path: str) -> bytes:
+        target = self.resolve_artifact_path(run_id, relative_path)
+        if not target.is_file():
+            raise ArtifactError(f"Artifact not found: {relative_path}")
+        return target.read_bytes()
+
+    def verify_artifact(self, run_id: str, ref: ArtifactRef) -> bool:
+        """Verify an artifact exists on disk and matches its recorded size and SHA-256."""
+        target = self.resolve_artifact_path(run_id, ref.relative_path)
+        if not target.is_file():
+            return False
+        data = target.read_bytes()
+        return len(data) == ref.size_bytes and _sha256_bytes(data) == ref.sha256

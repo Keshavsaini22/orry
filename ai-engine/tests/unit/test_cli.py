@@ -6,9 +6,15 @@ import io
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
-from orrry.cli import EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_VALIDATION_ERROR, main
+from orrry.cli import (
+    EXIT_NOT_IMPLEMENTED,
+    EXIT_OK,
+    EXIT_VALIDATION_ERROR,
+    main,
+)
 
 PINNED_IMAGE = (
     "registry.example.com/runtime/node@sha256:"
@@ -105,9 +111,27 @@ def test_cli_run_and_status_return_not_implemented_in_foundation(tmp_path: Path)
     )
     assert run_code == EXIT_NOT_IMPLEMENTED
 
-    status_code = main(
-        ["--config", str(config_path), "status", "--run-id", "run-100"],
+    resume_code = main(
+        ["--config", str(config_path), "resume", "--run-id", "run-100"],
         stdout=out,
         stderr=err,
     )
-    assert status_code == EXIT_NOT_IMPLEMENTED
+    assert resume_code == EXIT_NOT_IMPLEMENTED
+
+
+def test_cli_migrate_requires_database_dsn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path, _ = _write_valid_fixtures(tmp_path)
+    monkeypatch.delenv("ORRRY_DATABASE_DSN", raising=False)
+    out = io.StringIO()
+    err = io.StringIO()
+
+    code = main(
+        ["--config", str(config_path), "migrate"],
+        stdout=out,
+        stderr=err,
+    )
+    assert code == EXIT_VALIDATION_ERROR
+    assert "ORRRY_DATABASE_DSN" in err.getvalue()

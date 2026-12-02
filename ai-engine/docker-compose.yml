@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:17.4-alpine
+    container_name: orrry-postgres
+    environment:
+      POSTGRES_DB: ${ORRRY_PG_DB:-orrry}
+      POSTGRES_USER: ${ORRRY_PG_USER:-orrry}
+      POSTGRES_PASSWORD: ${ORRRY_PG_PASSWORD:-orrry_local_dev}
+    ports:
+      - "${ORRRY_PG_PORT:-5432}:5432"
+    volumes:
+      - orrry_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+volumes:
+  orrry_pgdata:

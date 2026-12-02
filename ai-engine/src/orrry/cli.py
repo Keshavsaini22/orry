@@ -3,7 +3,8 @@
 Exit codes:
   0   Command succeeded.
   2   Validation, schema, or configuration error.
-  3   Subcommand depends on a later milestone (persistence/runner not wired yet).
+  3   Subcommand depends on a later milestone (runner/workflow not wired yet).
+  4   Database, lock, or persistence operational error.
   130 Interrupted by operator.
 """
 
@@ -16,15 +17,24 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
+import psycopg
 from pydantic import ValidationError
 
 from orrry.config import ConfigError, EngineConfig, load_engine_config, load_repository_profile
 from orrry.logging import configure_logging
 from orrry.models import RunRequest, validate_safe_identifier
+from orrry.persistence import (
+    AdvisoryRunLock,
+    PersistenceError,
+    RunStore,
+    open_dict_connection,
+    setup_database,
+)
 
 EXIT_OK = 0
 EXIT_VALIDATION_ERROR = 2
 EXIT_NOT_IMPLEMENTED = 3
+EXIT_PERSISTENCE_ERROR = 4
 EXIT_INTERRUPTED = 130
 
 
@@ -41,6 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to trusted engine YAML configuration file.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser(
+        "migrate",
+        help="Apply numbered SQL migrations and initialize LangGraph checkpoint tables.",
+    )
 
     validate_cmd = subparsers.add_parser(
         "validate",
@@ -67,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (
         ("resume", "Resume an interrupted run from its last valid checkpoint."),
         ("status", "Show persisted status and summary for a run."),
-        ("abandon", "Clean up an interrupted run and release orphaned resources."),
+        ("abandon", "Clean up an interrupted run and mark it cancelled."),
     ):
         sub = subparsers.add_parser(name, help=help_text)
         sub.add_argument(
@@ -93,6 +108,15 @@ def _load_request(request_path: Path) -> RunRequest:
         return RunRequest.model_validate(raw)
     except ValidationError as exc:
         raise ConfigError(f"Invalid RunRequest: {exc}") from exc
+
+
+def _require_dsn(config: EngineConfig) -> str:
+    dsn = config.resolve_database_dsn()
+    if not dsn:
+        raise ConfigError(
+            f"Database DSN environment variable {config.database_dsn_env_var!r} is not set"
+        )
+    return dsn
 
 
 def _handle_validate(
@@ -130,6 +154,91 @@ def _handle_validate(
     return EXIT_OK
 
 
+def _handle_migrate(config: EngineConfig, stdout: TextIO) -> int:
+    logger = configure_logging(
+        level=config.log_level,
+        log_format=config.log_format,
+        secrets=config.collect_secret_values(),
+    )
+    dsn = _require_dsn(config)
+    applied = setup_database(dsn, config.migrations_dir)
+    logger.info(
+        "Applied database migrations and verified checkpoint schema",
+        extra={"stage": "migrate"},
+    )
+    stdout.write(
+        json.dumps(
+            {"status": "ok", "applied_migrations": applied, "checkpointer_ready": True},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    return EXIT_OK
+
+
+def _handle_status(config: EngineConfig, run_id: str, stdout: TextIO, stderr: TextIO) -> int:
+    safe_run = validate_safe_identifier(run_id, "run_id")
+    dsn = _require_dsn(config)
+    with open_dict_connection(dsn) as conn:
+        record = RunStore(conn).get_run(safe_run)
+    if record is None:
+        stderr.write(f"Run not found: {safe_run}\n")
+        return EXIT_PERSISTENCE_ERROR
+
+    stdout.write(
+        json.dumps(
+            {
+                "run_id": record.run_id,
+                "issue_id": record.request.issue.id,
+                "repository_id": record.request.repository_id,
+                "status": record.status.value,
+                "outcome": record.outcome.value if record.outcome is not None else None,
+                "base_commit": record.base_commit,
+                "result_ref": record.result_ref,
+                "workflow_version": record.workflow_version,
+                "usage": record.usage.model_dump(mode="json"),
+                "created_at": record.created_at.isoformat(),
+                "updated_at": record.updated_at.isoformat(),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    return EXIT_OK
+
+
+def _handle_abandon(config: EngineConfig, run_id: str, stdout: TextIO) -> int:
+    safe_run = validate_safe_identifier(run_id, "run_id")
+    logger = configure_logging(
+        level=config.log_level,
+        log_format=config.log_format,
+        secrets=config.collect_secret_values(),
+    )
+    dsn = _require_dsn(config)
+    with AdvisoryRunLock(dsn), open_dict_connection(dsn) as conn:
+        record = RunStore(conn).abandon_run(safe_run)
+
+    logger.info(
+        "Abandoned run and marked status CANCELLED",
+        extra={"run_id": safe_run, "stage": "abandon"},
+    )
+    stdout.write(
+        json.dumps(
+            {
+                "run_id": record.run_id,
+                "status": record.status.value,
+                "outcome": record.outcome.value if record.outcome is not None else None,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    return EXIT_OK
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -151,20 +260,29 @@ def main(
         config = load_engine_config(args.config)
         if args.command == "validate":
             return _handle_validate(config, args.request, out)
+        if args.command == "migrate":
+            return _handle_migrate(config, out)
+        if args.command == "status":
+            return _handle_status(config, args.run_id, out, err)
+        if args.command == "abandon":
+            return _handle_abandon(config, args.run_id, out)
 
         if args.command == "run":
             _load_request(args.request)
-        elif args.command in ("resume", "status", "abandon"):
+        elif args.command == "resume":
             validate_safe_identifier(args.run_id, "run_id")
 
         err.write(
             f"Command '{args.command}' is not available yet: "
-            "persistence and execution runner milestones are not implemented.\n"
+            "execution runner and workflow milestones are not implemented.\n"
         )
         return EXIT_NOT_IMPLEMENTED
     except (ConfigError, ValueError) as exc:
         err.write(f"Validation error: {exc}\n")
         return EXIT_VALIDATION_ERROR
+    except (PersistenceError, psycopg.Error) as exc:
+        err.write(f"Persistence error: {exc}\n")
+        return EXIT_PERSISTENCE_ERROR
     except KeyboardInterrupt:
         err.write("Interrupted by operator.\n")
         return EXIT_INTERRUPTED
