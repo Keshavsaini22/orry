@@ -3,8 +3,8 @@
 Exit codes:
   0   Command succeeded.
   2   Validation, schema, or configuration error.
-  3   Subcommand depends on a later milestone (runner/workflow not wired yet).
   4   Database, lock, or persistence operational error.
+  5   Sandbox or execution runtime error.
   130 Interrupted by operator.
 """
 
@@ -30,11 +30,13 @@ from orrry.persistence import (
     open_dict_connection,
     setup_database,
 )
+from orrry.sandbox import SandboxError
+from orrry.service import RunService
 
 EXIT_OK = 0
 EXIT_VALIDATION_ERROR = 2
-EXIT_NOT_IMPLEMENTED = 3
 EXIT_PERSISTENCE_ERROR = 4
+EXIT_RUNTIME_ERROR = 5
 EXIT_INTERRUPTED = 130
 
 
@@ -239,6 +241,20 @@ def _handle_abandon(config: EngineConfig, run_id: str, stdout: TextIO) -> int:
     return EXIT_OK
 
 
+def _handle_run(config: EngineConfig, request_path: Path, stdout: TextIO) -> int:
+    request = _load_request(request_path)
+    result = RunService(config).start_run(request)
+    stdout.write(json.dumps(result.to_json_dict(), indent=2, sort_keys=True) + "\n")
+    return EXIT_OK
+
+
+def _handle_resume(config: EngineConfig, run_id: str, stdout: TextIO) -> int:
+    safe_run = validate_safe_identifier(run_id, "run_id")
+    result = RunService(config).resume_run(safe_run)
+    stdout.write(json.dumps(result.to_json_dict(), indent=2, sort_keys=True) + "\n")
+    return EXIT_OK
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -266,23 +282,22 @@ def main(
             return _handle_status(config, args.run_id, out, err)
         if args.command == "abandon":
             return _handle_abandon(config, args.run_id, out)
-
         if args.command == "run":
-            _load_request(args.request)
-        elif args.command == "resume":
-            validate_safe_identifier(args.run_id, "run_id")
+            return _handle_run(config, args.request, out)
+        if args.command == "resume":
+            return _handle_resume(config, args.run_id, out)
 
-        err.write(
-            f"Command '{args.command}' is not available yet: "
-            "execution runner and workflow milestones are not implemented.\n"
-        )
-        return EXIT_NOT_IMPLEMENTED
+        err.write(f"Unknown command: {args.command}\n")
+        return EXIT_VALIDATION_ERROR
     except (ConfigError, ValueError) as exc:
         err.write(f"Validation error: {exc}\n")
         return EXIT_VALIDATION_ERROR
     except (PersistenceError, psycopg.Error) as exc:
         err.write(f"Persistence error: {exc}\n")
         return EXIT_PERSISTENCE_ERROR
+    except SandboxError as exc:
+        err.write(f"Sandbox error: {exc}\n")
+        return EXIT_RUNTIME_ERROR
     except KeyboardInterrupt:
         err.write("Interrupted by operator.\n")
         return EXIT_INTERRUPTED

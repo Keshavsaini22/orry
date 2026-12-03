@@ -1,0 +1,313 @@
+"""Independent trusted verification: diff integrity, red-to-green, and profile checks."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from pathlib import Path
+
+from pydantic import Field
+
+from orrry.artifacts import ArtifactStore
+from orrry.config import RepositoryProfile, redact_secrets
+from orrry.models import (
+    ArtifactRef,
+    CheckResult,
+    CheckStatus,
+    StrictModel,
+)
+from orrry.sandbox import (
+    DockerSandboxRunner,
+    PinnedSnapshot,
+    create_workspace_copy,
+    remove_tree_force,
+)
+from orrry.tools import (
+    _PROTECTED_CONFIG_NAMES,
+    _is_within_allowed_write_paths,
+    compute_git_diff,
+)
+
+_ZERO_TESTS_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?m)^#\s+tests\s+0\b"),
+    re.compile(r"(?i)\bcollected\s+0\s+items\b"),
+    re.compile(r"(?i)\bno\s+tests\s+found\b"),
+)
+
+
+class VerificationOutcome(StrictModel):
+    """Trusted verification verdict and collected check artifacts for one candidate."""
+
+    passed: bool
+    candidate_hash: str
+    patch_ref: str
+    changed_files: list[str] = Field(default_factory=list)
+    checks: list[CheckResult] = Field(default_factory=list)
+    artifacts: list[ArtifactRef] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    failure_reasons: list[str] = Field(default_factory=list)
+    diff_text: str = ""
+
+
+def _has_zero_tests_output(stdout: str, stderr: str) -> bool:
+    combined = f"{stdout}\n{stderr}"
+    return any(pattern.search(combined) for pattern in _ZERO_TESTS_PATTERNS)
+
+
+def validate_candidate_diff(
+    *,
+    candidate_dir: Path,
+    changed_files: list[str],
+    diff_text: str,
+    profile: RepositoryProfile,
+    frozen_repro_path: str | None,
+) -> list[str]:
+    """Validate candidate diff scope, protected files, symlinks, and frozen test integrity."""
+    violations: list[str] = []
+    if not diff_text.strip() or not changed_files:
+        violations.append("Candidate workspace contains no code changes.")
+        return violations
+
+    norm_frozen = frozen_repro_path.strip("/") if frozen_repro_path else None
+    resolved_cand = candidate_dir.resolve()
+
+    for rel in changed_files:
+        norm_rel = rel.strip("/")
+        parts = norm_rel.split("/")
+        if any(p in ("", ".", "..", ".git") for p in parts):
+            violations.append(f"Disallowed path segment in diff: {rel}")
+            continue
+        if Path(norm_rel).name in _PROTECTED_CONFIG_NAMES:
+            violations.append(f"Modified protected config/lockfile: {rel}")
+        if norm_frozen and norm_rel == norm_frozen:
+            violations.append(f"Modified frozen reproduction test: {rel}")
+        if not _is_within_allowed_write_paths(norm_rel, profile.allowed_write_paths):
+            violations.append(f"Modified path outside allowed_write_paths: {rel}")
+
+        target = candidate_dir / norm_rel
+        if target.is_symlink():
+            violations.append(f"Candidate introduced or modified a symlink: {rel}")
+        elif target.exists() and not target.resolve().is_relative_to(resolved_cand):
+            violations.append(f"Candidate path escaped workspace root: {rel}")
+
+    return violations
+
+
+def verify_candidate(
+    *,
+    run_id: str,
+    attempt: int,
+    candidate_dir: Path,
+    workspace_parent: Path,
+    profile: RepositoryProfile,
+    artifacts: ArtifactStore,
+    runner: DockerSandboxRunner,
+    frozen_repro_path: str,
+    frozen_repro_artifact: ArtifactRef,
+    secrets_to_redact: Iterable[str] = (),
+    max_output_bytes: int = 65536,
+) -> VerificationOutcome:
+    """Independently verify candidate patch integrity, red-to-green test, and profile checks."""
+    secrets = tuple(secrets_to_redact)
+    diff_text, changed_files = compute_git_diff(candidate_dir)
+    scrubbed_diff = redact_secrets(diff_text, extra_secrets=secrets)
+
+    patch_ref = artifacts.write_text(
+        run_id,
+        artifact_id=f"candidate-patch-{attempt}",
+        kind="patch",
+        relative_path=f"patches/candidate_attempt_{attempt}.diff",
+        text=scrubbed_diff if scrubbed_diff else "(empty diff)\n",
+        allow_overwrite=True,
+    )
+    candidate_hash = patch_ref.sha256
+
+    recorded_artifacts: list[ArtifactRef] = [patch_ref]
+    evidence_refs: list[str] = [patch_ref.relative_path]
+    checks: list[CheckResult] = []
+    failure_reasons = validate_candidate_diff(
+        candidate_dir=candidate_dir,
+        changed_files=changed_files,
+        diff_text=diff_text,
+        profile=profile,
+        frozen_repro_path=frozen_repro_path,
+    )
+
+    if failure_reasons:
+        return VerificationOutcome(
+            passed=False,
+            candidate_hash=candidate_hash,
+            patch_ref=patch_ref.relative_path,
+            changed_files=changed_files,
+            checks=checks,
+            artifacts=recorded_artifacts,
+            evidence_refs=evidence_refs,
+            failure_reasons=failure_reasons,
+            diff_text=scrubbed_diff,
+        )
+
+    # 1. Verify frozen reproduction artifact integrity and run red->green check in fresh copy.
+    if not artifacts.verify_artifact(run_id, frozen_repro_artifact):
+        return VerificationOutcome(
+            passed=False,
+            candidate_hash=candidate_hash,
+            patch_ref=patch_ref.relative_path,
+            changed_files=changed_files,
+            artifacts=recorded_artifacts,
+            evidence_refs=evidence_refs,
+            failure_reasons=["Frozen reproduction artifact failed SHA-256 integrity verification."],
+            diff_text=scrubbed_diff,
+        )
+
+    if not profile.reproduction_runner:
+        return VerificationOutcome(
+            passed=False,
+            candidate_hash=candidate_hash,
+            patch_ref=patch_ref.relative_path,
+            changed_files=changed_files,
+            artifacts=recorded_artifacts,
+            evidence_refs=evidence_refs,
+            failure_reasons=["Profile missing reproduction_runner for red-to-green verification."],
+            diff_text=scrubbed_diff,
+        )
+
+    frozen_bytes = artifacts.read_bytes(run_id, frozen_repro_artifact.relative_path)
+    repro_verify_ws = workspace_parent / f"verify_repro_{attempt}"
+    if repro_verify_ws.exists():
+        remove_tree_force(repro_verify_ws)
+
+    cand_snapshot = PinnedSnapshot(
+        repository_id=profile.repository_id,
+        base_branch=profile.base_branch,
+        base_commit="0" * 40,
+        baseline_dir=candidate_dir,
+    )
+    create_workspace_copy(cand_snapshot, repro_verify_ws)
+    try:
+        dest_test = (repro_verify_ws / frozen_repro_path).resolve()
+        if not dest_test.is_relative_to(repro_verify_ws.resolve()):
+            raise ValueError(f"Unsafe frozen_repro_path: {frozen_repro_path}")
+        dest_test.parent.mkdir(parents=True, exist_ok=True)
+        dest_test.write_bytes(frozen_bytes)
+
+        repro_out = runner.execute_in_container(
+            run_id=run_id,
+            role="candidate",
+            workspace_dir=repro_verify_ws,
+            command_argv=[*profile.reproduction_runner, frozen_repro_path],
+            profile=profile,
+            read_only_workspace=True,
+            secrets_to_redact=secrets,
+            max_output_bytes=max_output_bytes,
+        )
+    finally:
+        remove_tree_force(repro_verify_ws)
+
+    repro_log_text = (
+        f"attempt={attempt}\ncheck=frozen-reproduction-red-to-green\n"
+        f"exit_code={repro_out.exit_code}\ntimed_out={repro_out.timed_out}\n"
+        f"--- STDOUT ---\n{repro_out.stdout}\n--- STDERR ---\n{repro_out.stderr}\n"
+    )
+    repro_log_ref = artifacts.write_text(
+        run_id,
+        artifact_id=f"verify-repro-{attempt}",
+        kind="verification_log",
+        relative_path=f"evidence/verify_attempt_{attempt}_repro.log",
+        text=repro_log_text,
+        allow_overwrite=True,
+    )
+    recorded_artifacts.append(repro_log_ref)
+    evidence_refs.append(repro_log_ref.relative_path)
+
+    zero_tests = _has_zero_tests_output(repro_out.stdout, repro_out.stderr)
+    if repro_out.timed_out:
+        repro_status = CheckStatus.ERROR
+        failure_reasons.append("Frozen reproduction test timed out against candidate.")
+    elif repro_out.exit_code != 0:
+        repro_status = CheckStatus.FAIL
+        failure_reasons.append(
+            f"Frozen reproduction test failed against candidate (exit={repro_out.exit_code})."
+        )
+    elif zero_tests:
+        repro_status = CheckStatus.ERROR
+        failure_reasons.append("Frozen reproduction runner executed zero tests.")
+    else:
+        repro_status = CheckStatus.PASS
+
+    checks.append(
+        CheckResult(
+            name="frozen-reproduction-red-to-green",
+            status=repro_status,
+            required=True,
+            duration_seconds=repro_out.duration_seconds,
+            exit_code=repro_out.exit_code,
+            evidence_ref=repro_log_ref.relative_path,
+        )
+    )
+
+    # 2. Run all profile checks independently against a clean :ro mount of candidate_dir.
+    for check_cfg in profile.checks:
+        out = runner.run_profile_check(
+            run_id=run_id,
+            role="candidate",
+            workspace_dir=candidate_dir,
+            profile=profile,
+            check_name=check_cfg.name,
+            read_only_workspace=True,
+            secrets_to_redact=secrets,
+            max_output_bytes=max_output_bytes,
+        )
+        log_text = (
+            f"attempt={attempt}\ncheck={check_cfg.name}\nrequired={check_cfg.required}\n"
+            f"exit_code={out.exit_code}\ntimed_out={out.timed_out}\n"
+            f"--- STDOUT ---\n{out.stdout}\n--- STDERR ---\n{out.stderr}\n"
+        )
+        log_ref = artifacts.write_text(
+            run_id,
+            artifact_id=f"verify-{check_cfg.name}-{attempt}",
+            kind="verification_log",
+            relative_path=f"evidence/verify_attempt_{attempt}_{check_cfg.name}.log",
+            text=log_text,
+            allow_overwrite=True,
+        )
+        recorded_artifacts.append(log_ref)
+        evidence_refs.append(log_ref.relative_path)
+
+        zero_in_check = _has_zero_tests_output(out.stdout, out.stderr)
+        if out.timed_out:
+            status = CheckStatus.ERROR
+        elif out.exit_code != 0:
+            status = CheckStatus.FAIL
+        elif zero_in_check:
+            status = CheckStatus.ERROR
+        else:
+            status = CheckStatus.PASS
+
+        if check_cfg.required and status != CheckStatus.PASS:
+            failure_reasons.append(
+                f"Required check {check_cfg.name!r} did not pass "
+                f"(status={status.value}, exit={out.exit_code})."
+            )
+
+        checks.append(
+            CheckResult(
+                name=check_cfg.name,
+                status=status,
+                required=check_cfg.required,
+                duration_seconds=out.duration_seconds,
+                exit_code=out.exit_code,
+                evidence_ref=log_ref.relative_path,
+            )
+        )
+
+    return VerificationOutcome(
+        passed=(len(failure_reasons) == 0),
+        candidate_hash=candidate_hash,
+        patch_ref=patch_ref.relative_path,
+        changed_files=changed_files,
+        checks=checks,
+        artifacts=recorded_artifacts,
+        evidence_refs=evidence_refs,
+        failure_reasons=failure_reasons,
+        diff_text=scrubbed_diff,
+    )

@@ -10,7 +10,6 @@ import pytest
 import yaml
 
 from orrry.cli import (
-    EXIT_NOT_IMPLEMENTED,
     EXIT_OK,
     EXIT_VALIDATION_ERROR,
     main,
@@ -99,8 +98,12 @@ def test_cli_validate_rejects_missing_profile(tmp_path: Path) -> None:
     assert "Validation error" in err.getvalue()
 
 
-def test_cli_run_and_status_return_not_implemented_in_foundation(tmp_path: Path) -> None:
+def test_cli_run_and_resume_require_database_dsn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config_path, request_path = _write_valid_fixtures(tmp_path)
+    monkeypatch.delenv("ORRRY_DATABASE_DSN", raising=False)
     out = io.StringIO()
     err = io.StringIO()
 
@@ -109,14 +112,50 @@ def test_cli_run_and_status_return_not_implemented_in_foundation(tmp_path: Path)
         stdout=out,
         stderr=err,
     )
-    assert run_code == EXIT_NOT_IMPLEMENTED
+    assert run_code == EXIT_VALIDATION_ERROR
+    assert "ORRRY_DATABASE_DSN" in err.getvalue()
 
+    err_resume = io.StringIO()
     resume_code = main(
         ["--config", str(config_path), "resume", "--run-id", "run-100"],
         stdout=out,
+        stderr=err_resume,
+    )
+    assert resume_code == EXIT_VALIDATION_ERROR
+    assert "ORRRY_DATABASE_DSN" in err_resume.getvalue()
+
+
+def test_cli_run_delegates_to_run_service_and_prints_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orrry.models import Outcome, ReproductionStatus, RunResult
+
+    config_path, request_path = _write_valid_fixtures(tmp_path)
+    fake_result = RunResult(
+        run_id="run-100",
+        issue_id="BUG-42",
+        repository_id="billing-api",
+        outcome=Outcome.RESEARCH_COMPLETED,
+        summary="Delegated via RunService",
+        reproduction_status=ReproductionStatus.NOT_REPRODUCED,
+    )
+    monkeypatch.setattr(
+        "orrry.cli.RunService.start_run",
+        lambda self, req: fake_result,
+    )
+
+    out = io.StringIO()
+    err = io.StringIO()
+    code = main(
+        ["--config", str(config_path), "run", "--request", str(request_path)],
+        stdout=out,
         stderr=err,
     )
-    assert resume_code == EXIT_NOT_IMPLEMENTED
+    assert code == EXIT_OK
+    parsed = json.loads(out.getvalue())
+    assert parsed["run_id"] == "run-100"
+    assert parsed["outcome"] == "RESEARCH_COMPLETED"
 
 
 def test_cli_migrate_requires_database_dsn(

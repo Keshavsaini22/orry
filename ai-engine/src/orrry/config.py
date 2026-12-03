@@ -114,6 +114,7 @@ class RepositoryProfile(StrictModel):
     setup: list[list[str]] = Field(default_factory=list, max_length=32)
     fixture_reset: list[list[str]] = Field(default_factory=list, max_length=32)
     checks: list[CheckConfig] = Field(min_length=1, max_length=32)
+    reproduction_runner: list[str] | None = Field(default=None, min_length=1, max_length=32)
     services: list[SafeIdentifier] = Field(default_factory=list, max_length=16)
     skills: list[str] = Field(default_factory=list, max_length=64)
     allowed_write_paths: list[str] = Field(default_factory=list, max_length=64)
@@ -160,6 +161,13 @@ class RepositoryProfile(StrictModel):
     @classmethod
     def _check_command_lists(cls, commands: list[list[str]]) -> list[list[str]]:
         return [_validate_argv(cmd, "profile") for cmd in commands]
+
+    @field_validator("reproduction_runner")
+    @classmethod
+    def _check_reproduction_runner(cls, cmd: list[str] | None) -> list[str] | None:
+        if cmd is None:
+            return None
+        return _validate_argv(cmd, "reproduction_runner")
 
     @field_validator("services")
     @classmethod
@@ -235,6 +243,7 @@ class EngineConfig(StrictModel):
     schema_version: Literal[1] = 1
     database_dsn_env_var: str = Field(default="ORRRY_DATABASE_DSN", min_length=1, max_length=64)
     artifacts_dir: Path = Path("var/artifacts")
+    workspaces_dir: Path = Path("var/workspaces")
     profiles_dir: Path = Path("profiles")
     skills_dir: Path = Path("skills")
     migrations_dir: Path = Path("migrations")
@@ -290,6 +299,8 @@ def load_engine_config(
     env_overrides: dict[str, object] = {}
     if "ORRRY_ARTIFACTS_DIR" in env:
         env_overrides["artifacts_dir"] = env["ORRRY_ARTIFACTS_DIR"]
+    if "ORRRY_WORKSPACES_DIR" in env:
+        env_overrides["workspaces_dir"] = env["ORRRY_WORKSPACES_DIR"]
     if "ORRRY_PROFILES_DIR" in env:
         env_overrides["profiles_dir"] = env["ORRRY_PROFILES_DIR"]
     if "ORRRY_SKILLS_DIR" in env:
