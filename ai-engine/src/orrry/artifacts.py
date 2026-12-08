@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -175,3 +177,25 @@ class ArtifactStore:
             return False
         data = target.read_bytes()
         return len(data) == ref.size_bytes and _sha256_bytes(data) == ref.sha256
+
+    def prune_expired_runs(
+        self,
+        *,
+        older_than_days: int,
+        dry_run: bool = False,
+        now_epoch: float | None = None,
+    ) -> list[str]:
+        """Delete per-run artifact directories older than the retention window."""
+        if older_than_days < 0:
+            raise ArtifactError("older_than_days must be >= 0")
+        cutoff = (time.time() if now_epoch is None else now_epoch) - (older_than_days * 86400.0)
+        pruned: list[str] = []
+
+        for entry in sorted(self._root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.stat().st_mtime <= cutoff:
+                pruned.append(entry.name)
+                if not dry_run:
+                    shutil.rmtree(entry)
+        return pruned

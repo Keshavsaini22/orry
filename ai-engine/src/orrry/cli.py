@@ -20,6 +20,7 @@ from typing import TextIO
 import psycopg
 from pydantic import ValidationError
 
+from orrry.artifacts import ArtifactError, ArtifactStore
 from orrry.config import ConfigError, EngineConfig, load_engine_config, load_repository_profile
 from orrry.logging import configure_logging
 from orrry.models import RunRequest, validate_safe_identifier
@@ -92,6 +93,22 @@ def build_parser() -> argparse.ArgumentParser:
             required=True,
             help="Identifier of the target run.",
         )
+
+    prune_cmd = subparsers.add_parser(
+        "prune-artifacts",
+        help="Prune expired run artifact directories according to retention days.",
+    )
+    prune_cmd.add_argument(
+        "--older-than-days",
+        type=int,
+        required=True,
+        help="Delete run artifact directories older than this many days.",
+    )
+    prune_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report eligible run IDs without deleting files.",
+    )
 
     return parser
 
@@ -255,6 +272,30 @@ def _handle_resume(config: EngineConfig, run_id: str, stdout: TextIO) -> int:
     return EXIT_OK
 
 
+def _handle_prune_artifacts(
+    config: EngineConfig,
+    older_than_days: int,
+    dry_run: bool,
+    stdout: TextIO,
+) -> int:
+    store = ArtifactStore(config.artifacts_dir)
+    pruned = store.prune_expired_runs(older_than_days=older_than_days, dry_run=dry_run)
+    stdout.write(
+        json.dumps(
+            {
+                "status": "ok",
+                "dry_run": dry_run,
+                "older_than_days": older_than_days,
+                "pruned_runs": pruned,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    return EXIT_OK
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -286,10 +327,12 @@ def main(
             return _handle_run(config, args.request, out)
         if args.command == "resume":
             return _handle_resume(config, args.run_id, out)
+        if args.command == "prune-artifacts":
+            return _handle_prune_artifacts(config, args.older_than_days, args.dry_run, out)
 
         err.write(f"Unknown command: {args.command}\n")
         return EXIT_VALIDATION_ERROR
-    except (ConfigError, ValueError) as exc:
+    except (ConfigError, ArtifactError, ValueError) as exc:
         err.write(f"Validation error: {exc}\n")
         return EXIT_VALIDATION_ERROR
     except (PersistenceError, psycopg.Error) as exc:

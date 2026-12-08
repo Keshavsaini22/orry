@@ -1,0 +1,52 @@
+name: AI Engine CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff check src tests benchmarks
+      - run: uv run ruff format --check src tests benchmarks
+      - run: uv run pytest tests/unit -v
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.4-alpine
+        env:
+          POSTGRES_DB: orrry
+          POSTGRES_USER: orrry
+          POSTGRES_PASSWORD: orrry_local_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U orrry -d orrry"
+          --health-interval=2s
+          --health-timeout=5s
+          --health-retries=15
+    defaults:
+      run:
+        working-directory: ai-engine
+    env:
+      ORRRY_TEST_DATABASE_DSN: postgresql://orrry:orrry_local_dev@localhost:5432/orrry
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run pytest tests/integration/test_postgres_persistence.py -v

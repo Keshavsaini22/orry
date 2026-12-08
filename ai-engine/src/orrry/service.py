@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import signal
 import subprocess
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +40,25 @@ from orrry.sandbox import (
     remove_tree_force,
 )
 from orrry.workflow import WorkflowDeps, run_workflow
+
+
+@contextmanager
+def _sigterm_as_interrupt() -> Iterator[None]:
+    """Convert SIGTERM to KeyboardInterrupt on the main thread for clean shutdown."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _raise_interrupt(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    signal.signal(signal.SIGTERM, _raise_interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 class RunService:
@@ -164,6 +187,26 @@ class RunService:
                         check=True,
                     )
 
+    def _execute_with_recovery(
+        self,
+        *,
+        run_id: str,
+        run_store: RunStore,
+        budget: BudgetTracker,
+        fn: Callable[[], RunResult],
+    ) -> RunResult:
+        try:
+            with _sigterm_as_interrupt():
+                return fn()
+        except (KeyboardInterrupt, Exception):
+            run_store.update_run(
+                run_id,
+                status=RunStatus.INTERRUPTED,
+                usage=budget.snapshot(),
+            )
+            self.runner.cleanup_orphans(run_id)
+            raise
+
     def start_run(self, request: RunRequest) -> RunResult:
         """Start a new exclusive Phase 1 run from a validated RunRequest."""
         dsn = self._require_dsn()
@@ -197,7 +240,7 @@ class RunService:
                     lock=lock,
                 )
 
-                try:
+                def _run() -> RunResult:
                     with open_checkpointer(dsn) as saver:
                         return run_workflow(
                             request,
@@ -206,22 +249,13 @@ class RunService:
                             checkpointer=saver,
                             resume=False,
                         )
-                except KeyboardInterrupt:
-                    run_store.update_run(
-                        request.run_id,
-                        status=RunStatus.INTERRUPTED,
-                        usage=budget.snapshot(),
-                    )
-                    self.runner.cleanup_orphans(request.run_id)
-                    raise
-                except Exception:
-                    run_store.update_run(
-                        request.run_id,
-                        status=RunStatus.INTERRUPTED,
-                        usage=budget.snapshot(),
-                    )
-                    self.runner.cleanup_orphans(request.run_id)
-                    raise
+
+                return self._execute_with_recovery(
+                    run_id=request.run_id,
+                    run_store=run_store,
+                    budget=budget,
+                    fn=_run,
+                )
 
     def resume_run(self, run_id: str) -> RunResult:
         """Resume an interrupted run after verifying versions, hashes, and runner state."""
@@ -285,7 +319,7 @@ class RunService:
                 lock=lock,
             )
 
-            try:
+            def _resume() -> RunResult:
                 with open_checkpointer(dsn) as saver:
                     ckpt = saver.get_tuple({"configurable": {"thread_id": safe_run}})
                     if ckpt is not None and isinstance(ckpt.checkpoint, dict):
@@ -304,19 +338,10 @@ class RunService:
                         checkpointer=saver,
                         resume=True,
                     )
-            except KeyboardInterrupt:
-                run_store.update_run(
-                    safe_run,
-                    status=RunStatus.INTERRUPTED,
-                    usage=budget.snapshot(),
-                )
-                self.runner.cleanup_orphans(safe_run)
-                raise
-            except Exception:
-                run_store.update_run(
-                    safe_run,
-                    status=RunStatus.INTERRUPTED,
-                    usage=budget.snapshot(),
-                )
-                self.runner.cleanup_orphans(safe_run)
-                raise
+
+            return self._execute_with_recovery(
+                run_id=safe_run,
+                run_store=run_store,
+                budget=budget,
+                fn=_resume,
+            )
