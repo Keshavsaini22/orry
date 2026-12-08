@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -82,6 +83,13 @@ def resolve_chat_model(
         "max_tokens": model_config.max_tokens,
         "timeout": model_config.timeout_seconds,
     }
+    if model_config.api_key_env_var is not None:
+        api_key = os.environ.get(model_config.api_key_env_var, "")
+        if not api_key:
+            raise ConfigError(
+                f"Configured model API key env var {model_config.api_key_env_var!r} is not set"
+            )
+        kwargs["api_key"] = api_key
     return init_chat_model(**kwargs)
 
 

@@ -277,6 +277,32 @@ class EngineConfig(StrictModel):
         return values
 
 
+def load_env_file(env_path: Path, *, override: bool = False) -> dict[str, str]:
+    """Parse KEY=VALUE lines from a .env file into os.environ (never fails if absent)."""
+    if not env_path.is_file():
+        return {}
+    loaded: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if not key or not val:
+            continue
+        if override or key not in os.environ:
+            os.environ[key] = val
+            loaded[key] = val
+    return loaded
+
+
 def load_engine_config(
     config_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
@@ -311,6 +337,19 @@ def load_engine_config(
         env_overrides["log_level"] = env["ORRRY_LOG_LEVEL"]
     if "ORRRY_LOG_FORMAT" in env:
         env_overrides["log_format"] = env["ORRRY_LOG_FORMAT"]
+
+    model_data: dict[str, object] = {}
+    raw_model = data.get("model")
+    if isinstance(raw_model, dict):
+        model_data.update(raw_model)
+    if env.get("ORRRY_MODEL_PROVIDER"):
+        model_data["provider"] = env["ORRRY_MODEL_PROVIDER"]
+    if env.get("ORRRY_MODEL_NAME"):
+        model_data["model_name"] = env["ORRRY_MODEL_NAME"]
+    if env.get("ORRRY_MODEL_API_KEY_ENV_VAR"):
+        model_data["api_key_env_var"] = env["ORRRY_MODEL_API_KEY_ENV_VAR"]
+    if model_data:
+        data["model"] = model_data
 
     data.update(env_overrides)
     try:

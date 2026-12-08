@@ -10,6 +10,7 @@ import yaml
 from orrry.config import (
     ConfigError,
     load_engine_config,
+    load_env_file,
     load_repository_profile,
     redact_secrets,
 )
@@ -124,3 +125,35 @@ def test_redact_secrets_scrubs_explicit_and_pattern_credentials() -> None:
     assert "abcdef1234567890" not in scrubbed
     assert "myCustomSecretValue" not in scrubbed
     assert "[REDACTED]" in scrubbed
+
+
+def test_load_env_file_and_model_env_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment\n"
+        'ORRRY_MODEL_PROVIDER="google_genai"\n'
+        "ORRRY_MODEL_NAME=gemini-2.5-flash\n"
+        "ORRRY_MODEL_API_KEY_ENV_VAR=GEMINI_API_KEY\n"
+        "GEMINI_API_KEY=\n",
+        encoding="utf-8",
+    )
+    for var in (
+        "ORRRY_MODEL_PROVIDER",
+        "ORRRY_MODEL_NAME",
+        "ORRRY_MODEL_API_KEY_ENV_VAR",
+        "GEMINI_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("ORRRY_MODEL_NAME", "already-set-in-shell")
+    loaded = load_env_file(env_file)
+    assert loaded["ORRRY_MODEL_PROVIDER"] == "google_genai"
+    assert "GEMINI_API_KEY" not in loaded  # blank values are not injected
+
+    cfg = load_engine_config()
+    assert cfg.model.provider == "google_genai"
+    assert cfg.model.model_name == "already-set-in-shell"
+    assert cfg.model.api_key_env_var == "GEMINI_API_KEY"

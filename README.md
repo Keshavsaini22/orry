@@ -11,8 +11,8 @@ Python 3.12, `uv`, Docker & Docker Compose, Git.
 ```bash
 cd ai-engine
 uv sync --locked
+cp -n .env.example .env   # then paste your GEMINI_API_KEY in .env
 docker compose up -d --wait
-export ORRRY_DATABASE_DSN="postgresql://orrry:orrry_local_dev@localhost:5432/orrry"
 uv run orrry migrate
 ```
 

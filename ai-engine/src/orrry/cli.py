@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -21,7 +22,13 @@ import psycopg
 from pydantic import ValidationError
 
 from orrry.artifacts import ArtifactError, ArtifactStore
-from orrry.config import ConfigError, EngineConfig, load_engine_config, load_repository_profile
+from orrry.config import (
+    ConfigError,
+    EngineConfig,
+    load_engine_config,
+    load_env_file,
+    load_repository_profile,
+)
 from orrry.logging import configure_logging
 from orrry.models import RunRequest, validate_safe_identifier
 from orrry.persistence import (
@@ -301,10 +308,13 @@ def main(
     *,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
+    env_file: Path | None = Path(".env"),
 ) -> int:
     """CLI entrypoint returning a documented process exit code."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
+    if env_file is not None and "PYTEST_CURRENT_TEST" not in os.environ:
+        load_env_file(env_file)
     parser = build_parser()
 
     try:
