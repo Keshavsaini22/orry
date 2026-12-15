@@ -228,21 +228,51 @@ class ReviewFinding(StrictModel):
     """Single structured finding raised by the independent review agent."""
 
     severity: FindingSeverity
-    category: str = Field(min_length=1, max_length=128)
-    file_path: str | None = Field(default=None, min_length=1, max_length=512)
-    line: int | None = Field(default=None, ge=1)
-    evidence: str = Field(min_length=1, max_length=4000)
-    explanation: str = Field(min_length=1, max_length=4000)
-    recommendation: str = Field(min_length=1, max_length=4000)
+    category: str
+    file_path: str | None = None
+    line: int | None = None
+    evidence: str
+    explanation: str
+    recommendation: str
+
+    @field_validator("category", "evidence", "explanation", "recommendation")
+    @classmethod
+    def _check_non_empty(cls, value: str) -> str:
+        if not value or not value.strip():
+            raise ValueError("must not be empty")
+        if len(value) > 4000:
+            raise ValueError("exceeds maximum length of 4000")
+        return value
+
+    @field_validator("line")
+    @classmethod
+    def _check_line(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError("line must be >= 1")
+        return value
 
 
 class ReviewReport(StrictModel):
     """Structured verdict tied to a specific candidate patch hash."""
 
     verdict: ReviewVerdict
-    candidate_hash: str = Field(min_length=64, max_length=64)
-    summary: str = Field(min_length=1, max_length=4000)
-    findings: list[ReviewFinding] = Field(default_factory=list, max_length=100)
+    candidate_hash: str
+    summary: str
+    findings: list[ReviewFinding] = Field(default_factory=list)
+
+    @field_validator("summary")
+    @classmethod
+    def _check_summary(cls, value: str) -> str:
+        if not value or not value.strip() or len(value) > 4000:
+            raise ValueError("summary must be 1..4000 chars")
+        return value
+
+    @field_validator("findings")
+    @classmethod
+    def _check_findings_count(cls, value: list[ReviewFinding]) -> list[ReviewFinding]:
+        if len(value) > 100:
+            raise ValueError("findings list must have <= 100 items")
+        return value
 
     @field_validator("candidate_hash")
     @classmethod

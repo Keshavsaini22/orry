@@ -34,7 +34,7 @@ from orrry.persistence import (
     setup_database,
 )
 
-DEFAULT_TEST_DSN = "postgresql://orrry:orrry_local_dev@localhost:5432/orrry"
+DEFAULT_TEST_DSN = "postgresql://orrry:orrry_local_dev@localhost:5433/orrry"
 MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
 
 

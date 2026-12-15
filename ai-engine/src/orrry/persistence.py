@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -139,55 +140,60 @@ class AdvisoryRunLock:
         self._dsn = dsn
         self._lock_key = lock_key
         self._conn: psycopg.Connection[Any] | None = None
+        self._thread_lock = threading.RLock()
 
     @property
     def is_acquired(self) -> bool:
-        return self._conn is not None and not self._conn.closed
+        with self._thread_lock:
+            return self._conn is not None and not self._conn.closed
 
     def acquire(self) -> None:
-        if self.is_acquired:
-            raise RunLockError("AdvisoryRunLock already held by this instance")
-        conn = psycopg.connect(self._dsn, autocommit=True)
-        try:
-            row = conn.execute(
-                "SELECT pg_try_advisory_lock(%s)",
-                (self._lock_key,),
-            ).fetchone()
-            acquired = bool(row[0]) if row is not None else False
-            if not acquired:
-                conn.close()
-                raise RunLockError(
-                    "Another active run or exclusive operation already holds the run lock"
-                )
-            self._conn = conn
-        except Exception:
-            if not conn.closed:
-                conn.close()
-            raise
+        with self._thread_lock:
+            if self.is_acquired:
+                raise RunLockError("AdvisoryRunLock already held by this instance")
+            conn = psycopg.connect(self._dsn, autocommit=True)
+            try:
+                row = conn.execute(
+                    "SELECT pg_try_advisory_lock(%s)",
+                    (self._lock_key,),
+                ).fetchone()
+                acquired = bool(row[0]) if row is not None else False
+                if not acquired:
+                    conn.close()
+                    raise RunLockError(
+                        "Another active run or exclusive operation already holds the run lock"
+                    )
+                self._conn = conn
+            except Exception:
+                if not conn.closed:
+                    conn.close()
+                raise
 
     def is_healthy(self) -> bool:
         """Verify the lock session connection is still alive."""
-        if self._conn is None or self._conn.closed:
-            return False
-        try:
-            row = self._conn.execute("SELECT 1").fetchone()
-            return row is not None and row[0] == 1
-        except psycopg.Error:
-            return False
+        with self._thread_lock:
+            if self._conn is None or self._conn.closed:
+                return False
+            try:
+                row = self._conn.execute("SELECT 1").fetchone()
+                return row is not None and row[0] == 1
+            except psycopg.Error:
+                return False
 
     def release(self) -> None:
-        conn = self._conn
-        self._conn = None
-        if conn is None:
-            return
-        try:
-            if not conn.closed:
-                conn.execute("SELECT pg_advisory_unlock(%s)", (self._lock_key,))
-        except psycopg.Error:
-            pass
-        finally:
-            if not conn.closed:
-                conn.close()
+        with self._thread_lock:
+            conn = self._conn
+            self._conn = None
+            if conn is None:
+                return
+            try:
+                if not conn.closed:
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (self._lock_key,))
+            except psycopg.Error:
+                pass
+            finally:
+                if not conn.closed:
+                    conn.close()
 
     def __enter__(self) -> AdvisoryRunLock:
         self.acquire()
@@ -226,6 +232,7 @@ class RunStore:
 
     def __init__(self, conn: psycopg.Connection[dict[str, Any]]) -> None:
         self._conn = conn
+        self._lock = threading.RLock()
 
     def create_run(
         self,
@@ -239,7 +246,7 @@ class RunStore:
         request_payload = request.model_dump(mode="json")
         usage_payload = UsageSummary().model_dump(mode="json")
 
-        with self._conn.transaction():
+        with self._lock, self._conn.transaction():
             row = self._conn.execute(
                 """
                 INSERT INTO runs (
@@ -279,10 +286,11 @@ class RunStore:
 
     def get_run(self, run_id: str) -> RunRecord | None:
         safe_run = validate_safe_identifier(run_id, "run_id")
-        row = self._conn.execute(
-            "SELECT * FROM runs WHERE run_id = %s",
-            (safe_run,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM runs WHERE run_id = %s",
+                (safe_run,),
+            ).fetchone()
         return _row_to_run_record(row) if row is not None else None
 
     def update_run(
@@ -296,7 +304,7 @@ class RunStore:
         usage: UsageSummary | None = None,
     ) -> RunRecord:
         safe_run = validate_safe_identifier(run_id, "run_id")
-        with self._conn.transaction():
+        with self._lock, self._conn.transaction():
             row = self._conn.execute(
                 """
                 UPDATE runs
@@ -325,7 +333,7 @@ class RunStore:
     def abandon_run(self, run_id: str) -> RunRecord:
         """Mark an active or interrupted run as CANCELLED."""
         safe_run = validate_safe_identifier(run_id, "run_id")
-        with self._conn.transaction():
+        with self._lock, self._conn.transaction():
             existing = self.get_run(safe_run)
             if existing is None:
                 raise PersistenceError(f"Run not found: {safe_run!r}")

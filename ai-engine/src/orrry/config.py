@@ -210,7 +210,7 @@ class ModelConfig(StrictModel):
 
     provider: str | None = Field(default=None, min_length=1, max_length=64)
     model_name: str | None = Field(default=None, min_length=1, max_length=128)
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=128, le=128000)
     timeout_seconds: int = Field(default=120, ge=5, le=900)
     api_key_env_var: str | None = Field(default=None, min_length=1, max_length=64)

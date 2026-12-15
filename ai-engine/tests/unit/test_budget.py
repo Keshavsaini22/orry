@@ -45,3 +45,25 @@ def test_budget_tracker_enforces_tool_cost_fix_hypothesis_and_time_limits() -> N
     with pytest.raises(BudgetExceededError, match="time budget"):
         tracker.check_time_budget()
     assert len(updates) >= 4
+
+
+def test_budget_tracker_serializes_concurrent_tool_reservations() -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    active_callbacks = {"n": 0, "overlap": False}
+
+    def _on_update(_: UsageSummary) -> None:
+        active_callbacks["n"] += 1
+        if active_callbacks["n"] > 1:
+            active_callbacks["overlap"] = True
+        time.sleep(0.005)
+        active_callbacks["n"] -= 1
+
+    tracker = BudgetTracker(BudgetConfig(max_tool_calls=50), on_update=_on_update)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: tracker.reserve_tool_call(), range(20)))
+
+    assert sorted(results) == list(range(1, 21))
+    assert active_callbacks["overlap"] is False
+    assert tracker.snapshot().tool_calls == 20

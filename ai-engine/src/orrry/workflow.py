@@ -170,6 +170,7 @@ def _format_implementation_prompt_input(
     investigation: InvestigationOutput,
     frozen_repro_path: str,
     fix_feedback: str | None,
+    frozen_repro_content: str | None = None,
 ) -> str:
     issue = request.issue
     sections = [
@@ -190,12 +191,26 @@ def _format_implementation_prompt_input(
         f"- Frozen reproduction test (DO NOT MODIFY): {frozen_repro_path}",
         "Confirmed facts:",
         *([f"- {f}" for f in investigation.confirmed_facts] or ["- (none)"]),
-        "",
-        "Repository constraints:",
-        f"- available checks (via run_check): {[c.name for c in profile.checks]}",
-        f"- allowed_write_paths: {profile.allowed_write_paths or ['(any non-protected path)']}",
-        *_format_skills_section(skills),
     ]
+    if frozen_repro_content:
+        sections.extend(
+            [
+                "",
+                f"Frozen reproduction test content ({frozen_repro_path}):",
+                "```",
+                frozen_repro_content[:8192],
+                "```",
+            ]
+        )
+    sections.extend(
+        [
+            "",
+            "Repository constraints:",
+            f"- available checks (via run_check): {[c.name for c in profile.checks]}",
+            f"- allowed_write_paths: {profile.allowed_write_paths or ['(any non-protected path)']}",
+            *_format_skills_section(skills),
+        ]
+    )
     if fix_feedback:
         sections.extend(
             [
@@ -715,6 +730,16 @@ def build_workflow_graph(
             response_format=ImplementationOutput,
         )
 
+        frozen_repro_content: str | None = None
+        raw_frozen_art = state["frozen_repro_artifact"]
+        if isinstance(raw_frozen_art, dict) and raw_frozen_art.get("relative_path"):
+            try:
+                frozen_repro_content = deps.artifacts.read_bytes(
+                    request.run_id, raw_frozen_art["relative_path"]
+                ).decode("utf-8", errors="replace")
+            except Exception:
+                frozen_repro_content = None
+
         user_prompt = _format_implementation_prompt_input(
             request,
             profile,
@@ -722,6 +747,7 @@ def build_workflow_graph(
             investigation,
             frozen_repro_path,
             state["fix_feedback"],
+            frozen_repro_content=frozen_repro_content,
         )
         impl_dict = state["implementation"]
         try:

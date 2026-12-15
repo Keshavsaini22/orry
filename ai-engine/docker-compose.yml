@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: ${ORRRY_PG_USER:-orrry}
       POSTGRES_PASSWORD: ${ORRRY_PG_PASSWORD:-orrry_local_dev}
     ports:
-      - "${ORRRY_PG_PORT:-5432}:5432"
+      - "${ORRRY_PG_PORT:-5433}:5432"
     volumes:
       - orrry_pgdata:/var/lib/postgresql/data
     healthcheck:

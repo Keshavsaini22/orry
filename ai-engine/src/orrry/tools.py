@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -195,6 +196,7 @@ class ToolGateway:
         self.secrets = tuple(secrets_to_redact)
         self.logger = logger or logging.getLogger("orrry.tools")
         self.lock_health_check = lock_health_check
+        self._lock = threading.Lock()
         self.audit_log: list[ToolAuditEntry] = []
         self.evidence_refs: list[str] = []
         self.recorded_artifacts: list[ArtifactRef] = []
@@ -232,19 +234,20 @@ class ToolGateway:
 
             output, evidence_ref = fn(call_id)
             duration_ms = int((time.monotonic() - started) * 1000)
-            if evidence_ref:
-                self.evidence_refs.append(evidence_ref)
+            with self._lock:
+                if evidence_ref:
+                    self.evidence_refs.append(evidence_ref)
 
-            self.audit_log.append(
-                ToolAuditEntry(
-                    tool_call_id=call_id,
-                    role=self.role,
-                    tool_id=tool_id,
-                    status="ok",
-                    duration_ms=duration_ms,
-                    evidence_ref=evidence_ref,
+                self.audit_log.append(
+                    ToolAuditEntry(
+                        tool_call_id=call_id,
+                        role=self.role,
+                        tool_id=tool_id,
+                        status="ok",
+                        duration_ms=duration_ms,
+                        evidence_ref=evidence_ref,
+                    )
                 )
-            )
             self.logger.info(
                 f"Tool {tool_id} completed",
                 extra={
@@ -258,16 +261,17 @@ class ToolGateway:
         except (ToolPolicyError, BudgetExceededError) as exc:
             duration_ms = int((time.monotonic() - started) * 1000)
             msg = redact_secrets(str(exc), extra_secrets=self.secrets)
-            self.audit_log.append(
-                ToolAuditEntry(
-                    tool_call_id=call_id,
-                    role=self.role,
-                    tool_id=tool_id,
-                    status="denied",
-                    duration_ms=duration_ms,
-                    error=msg,
+            with self._lock:
+                self.audit_log.append(
+                    ToolAuditEntry(
+                        tool_call_id=call_id,
+                        role=self.role,
+                        tool_id=tool_id,
+                        status="denied",
+                        duration_ms=duration_ms,
+                        error=msg,
+                    )
                 )
-            )
             self.logger.warning(
                 f"Tool {tool_id} denied: {msg}",
                 extra={
@@ -284,16 +288,17 @@ class ToolGateway:
         except Exception as exc:
             duration_ms = int((time.monotonic() - started) * 1000)
             msg = redact_secrets(str(exc), extra_secrets=self.secrets)
-            self.audit_log.append(
-                ToolAuditEntry(
-                    tool_call_id=call_id,
-                    role=self.role,
-                    tool_id=tool_id,
-                    status="error",
-                    duration_ms=duration_ms,
-                    error=msg,
+            with self._lock:
+                self.audit_log.append(
+                    ToolAuditEntry(
+                        tool_call_id=call_id,
+                        role=self.role,
+                        tool_id=tool_id,
+                        status="error",
+                        duration_ms=duration_ms,
+                        error=msg,
+                    )
                 )
-            )
             self.logger.warning(
                 f"Tool {tool_id} failed: {msg}",
                 extra={
@@ -315,7 +320,8 @@ class ToolGateway:
             relative_path=f"evidence/{call_id}_{filename}",
             text=scrubbed,
         )
-        self.recorded_artifacts.append(ref)
+        with self._lock:
+            self.recorded_artifacts.append(ref)
         return ref
 
     def list_files(self, subpath: str = ".", max_entries: int = 200) -> str:

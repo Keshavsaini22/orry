@@ -22,7 +22,7 @@ cd ai-engine
 docker compose up -d --wait
 
 # 2. Export PostgreSQL DSN and install Python dependencies
-export ORRRY_DATABASE_DSN="postgresql://orrry:orrry_local_dev@localhost:5432/orrry"
+export ORRRY_DATABASE_DSN="postgresql://orrry:orrry_local_dev@localhost:5433/orrry"
 uv sync --locked
 
 # 3. Apply numbered SQL migrations and initialize LangGraph checkpoint tables
@@ -90,10 +90,10 @@ pg_dump "$ORRRY_DATABASE_DSN" --format=custom --file="orrry-backup-$(date +%F).d
 
 # Restore verification into a clean test database
 createdb orrry_restore_drill
-pg_restore --dbname="postgresql://orrry:orrry_local_dev@localhost:5432/orrry_restore_drill" \
+pg_restore --dbname="postgresql://orrry:orrry_local_dev@localhost:5433/orrry_restore_drill" \
   --clean --if-exists orrry-backup-$(date +%F).dump
 
 # Verify row counts and run status
-ORRRY_DATABASE_DSN="postgresql://orrry:orrry_local_dev@localhost:5432/orrry_restore_drill" \
+ORRRY_DATABASE_DSN="postgresql://orrry:orrry_local_dev@localhost:5433/orrry_restore_drill" \
   uv run orrry status --run-id <known-run-id>
 ```

@@ -11,10 +11,10 @@ from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from orrry.config import ConfigError, ModelConfig
-from orrry.models import BoundedText, StrictModel
+from orrry.models import StrictModel
 
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 
@@ -22,35 +22,65 @@ PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 class InvestigationHypothesis(StrictModel):
     """Single root-cause hypothesis tracked with supporting and missing evidence."""
 
-    description: BoundedText
-    supporting_evidence: list[BoundedText] = Field(default_factory=list, max_length=25)
-    missing_or_contradicting: list[BoundedText] = Field(default_factory=list, max_length=25)
+    description: str
+    supporting_evidence: list[str] = Field(default_factory=list)
+    missing_or_contradicting: list[str] = Field(default_factory=list)
     confidence: Literal["LOW", "MEDIUM", "HIGH"]
-    validation_experiment: BoundedText
+    validation_experiment: str
     status: Literal["OPEN", "SUPPORTED", "REJECTED", "INCONCLUSIVE"]
+
+    @field_validator("description", "validation_experiment")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        if not value or not value.strip() or len(value) > 2000:
+            raise ValueError("must be 1..2000 non-blank characters")
+        return value
 
 
 class InvestigationOutput(StrictModel):
     """Structured output returned by the Investigation agent."""
 
-    summary: str = Field(min_length=1, max_length=4000)
-    confirmed_facts: list[BoundedText] = Field(default_factory=list, max_length=50)
-    hypotheses: list[InvestigationHypothesis] = Field(default_factory=list, max_length=20)
-    root_cause: str | None = Field(default=None, min_length=1, max_length=2000)
-    reproduction_test_path: str | None = Field(default=None, min_length=1, max_length=512)
-    missing_information: list[BoundedText] = Field(default_factory=list, max_length=25)
-    recommended_next_steps: list[BoundedText] = Field(default_factory=list, max_length=25)
+    summary: str
+    confirmed_facts: list[str] = Field(default_factory=list)
+    hypotheses: list[InvestigationHypothesis] = Field(default_factory=list)
+    root_cause: str | None = None
+    reproduction_test_path: str | None = None
+    missing_information: list[str] = Field(default_factory=list)
+    recommended_next_steps: list[str] = Field(default_factory=list)
+
+    @field_validator("summary")
+    @classmethod
+    def _check_summary(cls, value: str) -> str:
+        if not value or not value.strip() or len(value) > 4000:
+            raise ValueError("summary must be 1..4000 non-blank characters")
+        return value
+
+    @field_validator("hypotheses")
+    @classmethod
+    def _check_hypotheses_len(
+        cls, value: list[InvestigationHypothesis]
+    ) -> list[InvestigationHypothesis]:
+        if len(value) > 20:
+            raise ValueError("hypotheses must have <= 20 items")
+        return value
 
 
 class ImplementationOutput(StrictModel):
     """Structured output returned by the Implementation agent."""
 
-    plan_summary: str = Field(min_length=1, max_length=4000)
-    change_summary: str = Field(min_length=1, max_length=4000)
-    modified_files: list[str] = Field(default_factory=list, max_length=100)
-    tests_added_or_updated: list[str] = Field(default_factory=list, max_length=50)
-    risks: list[BoundedText] = Field(default_factory=list, max_length=50)
-    assumptions: list[BoundedText] = Field(default_factory=list, max_length=50)
+    plan_summary: str
+    change_summary: str
+    modified_files: list[str] = Field(default_factory=list)
+    tests_added_or_updated: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+
+    @field_validator("plan_summary", "change_summary")
+    @classmethod
+    def _check_summaries(cls, value: str) -> str:
+        if not value or not value.strip() or len(value) > 4000:
+            raise ValueError("must be 1..4000 non-blank characters")
+        return value
 
 
 def load_prompt(name: str) -> str:
@@ -79,10 +109,11 @@ def resolve_chat_model(
     kwargs: dict[str, Any] = {
         "model": model_config.model_name,
         "model_provider": model_config.provider,
-        "temperature": model_config.temperature,
         "max_tokens": model_config.max_tokens,
         "timeout": model_config.timeout_seconds,
     }
+    if model_config.temperature is not None:
+        kwargs["temperature"] = model_config.temperature
     if model_config.api_key_env_var is not None:
         api_key = os.environ.get(model_config.api_key_env_var, "")
         if not api_key:
