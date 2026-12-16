@@ -15,24 +15,25 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
 from benchmarks.cases import DEFAULT_NODE_IMAGE, BenchmarkCase
-from orrry.agents.factory import ImplementationOutput, build_role_agent, load_prompt
-from orrry.artifacts import ArtifactStore
-from orrry.budget import BudgetExceededError, BudgetTracker
+from orrry.ai import ImplementationOutput, create_structured_agent, load_prompt_template
+from orrry.ai.tools import (
+    GuardedToolExecutor,
+    WorkspaceToolKit,
+    create_implementation_tools,
+    extract_model_usage_tokens,
+)
 from orrry.config import EngineConfig, RepositoryProfile
-from orrry.models import Outcome, ReproductionStatus, RunRequest, RunResult, StrictModel
-from orrry.sandbox import (
+from orrry.domain import Outcome, ReproductionStatus, RunRequest, RunResult, StrictModel
+from orrry.security import BudgetExceededError, RunBudgetEnforcer
+from orrry.storage import ArtifactStore
+from orrry.workflow import WorkflowDependencies, run_bugfix_workflow
+from orrry.workspace import (
     DockerSandboxRunner,
-    create_workspace_copy,
-    prepare_pinned_snapshot,
+    clone_and_pin_snapshot,
+    compute_git_diff,
+    copy_snapshot_to_writable_workspace,
     remove_tree_force,
 )
-from orrry.tools import (
-    ToolGateway,
-    build_implementation_tools,
-    compute_git_diff,
-    extract_tool_usage_tokens,
-)
-from orrry.workflow import WorkflowDeps, run_workflow
 
 HarnessMode = Literal["three_role", "single_agent"]
 
@@ -177,7 +178,7 @@ def evaluate_patch_with_hidden_tests(
     if eval_root.exists():
         remove_tree_force(eval_root)
 
-    snapshot = prepare_pinned_snapshot(
+    snapshot = clone_and_pin_snapshot(
         repository_id=profile.repository_id,
         remote=f"file://{repo_dir}",
         base_branch=profile.base_branch,
@@ -186,7 +187,7 @@ def evaluate_patch_with_hidden_tests(
         allow_local_remote=True,
         hide_future_commits=True,
     )
-    eval_ws = create_workspace_copy(snapshot, eval_root / "eval_ws")
+    eval_ws = copy_snapshot_to_writable_workspace(snapshot, eval_root / "eval_ws")
 
     try:
         if patch_ref is not None:
@@ -263,8 +264,8 @@ def run_single_agent_baseline(
     """Run a single-agent baseline on comparable budgets for benchmark comparison."""
     run_id = f"bench-single-{case.case_id}"
     run_dir = work_root / run_id
-    budget = BudgetTracker(config.budgets)
-    snapshot = prepare_pinned_snapshot(
+    budget = RunBudgetEnforcer(config.budgets)
+    snapshot = clone_and_pin_snapshot(
         repository_id=profile.repository_id,
         remote=f"file://{repo_dir}",
         base_branch=profile.base_branch,
@@ -273,9 +274,9 @@ def run_single_agent_baseline(
         allow_local_remote=True,
         hide_future_commits=True,
     )
-    cand_dir = create_workspace_copy(snapshot, run_dir / "candidate")
+    cand_dir = copy_snapshot_to_writable_workspace(snapshot, run_dir / "candidate")
     try:
-        gateway = ToolGateway(
+        executor = GuardedToolExecutor(
             run_id=run_id,
             role="implement",
             stage="single_agent",
@@ -286,11 +287,12 @@ def run_single_agent_baseline(
             artifacts=artifacts,
             runner=runner,
         )
-        agent = build_role_agent(
+        toolkit = WorkspaceToolKit(executor)
+        agent = create_structured_agent(
             name="single_agent_baseline",
             model=model,
-            tools=build_implementation_tools(gateway),
-            system_prompt=load_prompt("fix"),
+            tools=create_implementation_tools(toolkit),
+            system_prompt=load_prompt_template("fix"),
             response_format=ImplementationOutput,
         )
         prompt = (
@@ -305,7 +307,7 @@ def run_single_agent_baseline(
                 {"messages": [HumanMessage(content=prompt)]},
                 config={"recursion_limit": config.budgets.max_graph_recursion},
             )
-            in_tok, out_tok = extract_tool_usage_tokens(resp.get("messages", []))
+            in_tok, out_tok = extract_model_usage_tokens(resp.get("messages", []))
             budget.record_model_usage(input_tokens=in_tok, output_tokens=out_tok)
             struct = resp.get("structured_response")
             if isinstance(struct, ImplementationOutput):
@@ -390,7 +392,7 @@ def run_benchmark_suite(
                 base_commit_override=buggy_sha,
                 issue=case.issue,
             )
-            deps = WorkflowDeps(
+            deps = WorkflowDependencies(
                 config=config,
                 artifacts=artifacts,
                 runner=runner,
@@ -399,7 +401,7 @@ def run_benchmark_suite(
                 allow_local_remote=True,
                 remote_override=f"file://{repo_dir}",
             )
-            res_3 = run_workflow(req, profile, deps, checkpointer=InMemorySaver())
+            res_3 = run_bugfix_workflow(req, profile, deps, checkpointer=InMemorySaver())
             dur_3 = time.monotonic() - t0
             ev_3 = evaluate_patch_with_hidden_tests(
                 case=case,

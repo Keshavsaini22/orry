@@ -18,9 +18,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from benchmarks.cases import BenchmarkCase
 from benchmarks.runner import evaluate_patch_with_hidden_tests
-from orrry.artifacts import ArtifactStore
+from orrry.app import RunOrchestrator
 from orrry.config import CheckConfig, EngineConfig, RepositoryProfile
-from orrry.models import (
+from orrry.domain import (
     IssueInput,
     Outcome,
     ReproductionStatus,
@@ -28,9 +28,13 @@ from orrry.models import (
     RunRequest,
     RunStatus,
 )
-from orrry.persistence import RunStore, open_dict_connection, setup_database
-from orrry.sandbox import DockerSandboxRunner, SandboxError, remove_tree_force
-from orrry.service import RunService
+from orrry.storage import (
+    ArtifactStore,
+    PostgresRunRepository,
+    connect_postgres_dict_rows,
+    setup_database,
+)
+from orrry.workspace import DockerSandboxRunner, SandboxError, remove_tree_force
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "synthetic_booking"
 SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
@@ -93,7 +97,7 @@ def _require_docker_and_pg() -> tuple[DockerSandboxRunner, str]:
     except psycopg.Error as exc:
         pytest.skip(f"PostgreSQL unavailable ({dsn}): {exc}")
 
-    with open_dict_connection(dsn) as conn, conn.transaction():
+    with connect_postgres_dict_rows(dsn) as conn, conn.transaction():
         conn.execute(
             "DROP TABLE IF EXISTS runs, schema_migrations, "
             "checkpoints, checkpoint_blobs, checkpoint_writes, checkpoint_migrations CASCADE"
@@ -281,7 +285,7 @@ def test_phase1_full_run_crash_resume_and_hidden_eval_e2e(
                     ],
                 )
 
-            service1 = RunService(
+            service1 = RunOrchestrator(
                 config,
                 model=_E2EScriptedModel(handler=handler),
                 runner=runner,
@@ -292,17 +296,17 @@ def test_phase1_full_run_crash_resume_and_hidden_eval_e2e(
                 service1.start_run(request)
 
             # Confirm crash marked row INTERRUPTED and left zero workspaces/containers.
-            with open_dict_connection(dsn) as conn:
-                interrupted = RunStore(conn).get_run("run-e2e-1")
+            with connect_postgres_dict_rows(dsn) as conn:
+                interrupted = PostgresRunRepository(conn).get_run("run-e2e-1")
                 assert interrupted is not None
                 assert interrupted.status == RunStatus.INTERRUPTED
                 assert interrupted.base_commit == buggy_sha
             assert runner.list_managed_containers("run-e2e-1") == []
             assert not (config.workspaces_dir / "run-e2e-1").exists()
 
-            # Fresh RunService resumes from PostgresSaver checkpoint & restores workspaces!
+            # Fresh RunOrchestrator resumes from PostgresSaver checkpoint & restores workspaces!
             inv_calls_before_resume = inv_calls["count"]
-            service2 = RunService(
+            service2 = RunOrchestrator(
                 config,
                 model=_E2EScriptedModel(handler=handler),
                 runner=runner,
@@ -319,8 +323,8 @@ def test_phase1_full_run_crash_resume_and_hidden_eval_e2e(
             assert result.review.verdict == ReviewVerdict.APPROVED
             assert result.patch_ref is not None
 
-            with open_dict_connection(dsn) as conn:
-                completed = RunStore(conn).get_run("run-e2e-1")
+            with connect_postgres_dict_rows(dsn) as conn:
+                completed = PostgresRunRepository(conn).get_run("run-e2e-1")
                 assert completed is not None
                 assert completed.status == RunStatus.COMPLETED
                 assert completed.outcome == Outcome.VERIFIED_CANDIDATE

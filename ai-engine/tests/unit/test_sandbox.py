@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 
 from orrry.config import RepositoryProfile
-from orrry.sandbox import (
+from orrry.workspace import (
     DockerSandboxRunner,
     SandboxError,
     SandboxSecurityError,
-    _truncate_and_redact,
-    prepare_pinned_snapshot,
+    clone_and_pin_snapshot,
+    truncate_and_redact_output,
 )
 
 PINNED_NODE_IMAGE = "node@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a"
@@ -118,9 +118,9 @@ def test_build_docker_run_argv_blocks_unpinned_images_bad_paths_and_secrets(
             )
 
 
-def test_prepare_pinned_snapshot_blocks_local_remotes_by_default(tmp_path: Path) -> None:
+def test_clone_and_pin_snapshot_blocks_local_remotes_by_default(tmp_path: Path) -> None:
     with pytest.raises(SandboxSecurityError, match="Local file://"):
-        prepare_pinned_snapshot(
+        clone_and_pin_snapshot(
             repository_id="synthetic-booking",
             remote="file:///tmp/repo",
             base_branch="main",
@@ -146,7 +146,7 @@ def test_run_profile_check_rejects_unknown_check_name(tmp_path: Path) -> None:
 
 def test_truncate_and_redact_bounds_output_and_scrubs_secrets() -> None:
     raw = b"token=mysecretvalue123 " + (b"x" * 200)
-    text, truncated = _truncate_and_redact(raw, max_bytes=64, secrets=["mysecretvalue123"])
+    text, truncated = truncate_and_redact_output(raw, max_bytes=64, secrets=["mysecretvalue123"])
     assert truncated is True
     assert "mysecretvalue123" not in text
     assert "[REDACTED]" in text

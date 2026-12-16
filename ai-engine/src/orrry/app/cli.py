@@ -21,25 +21,21 @@ from typing import TextIO
 import psycopg
 from pydantic import ValidationError
 
-from orrry.artifacts import ArtifactError, ArtifactStore
-from orrry.config import (
-    ConfigError,
-    EngineConfig,
-    load_engine_config,
-    load_env_file,
-    load_repository_profile,
-)
-from orrry.logging import configure_logging
-from orrry.models import RunRequest, validate_safe_identifier
-from orrry.persistence import (
-    AdvisoryRunLock,
-    PersistenceError,
-    RunStore,
-    open_dict_connection,
+from orrry.app.run_orchestrator import RunOrchestrator
+from orrry.config.engine import ConfigError, EngineConfig, load_engine_config, load_env_file
+from orrry.config.repository_profile import load_repository_profile
+from orrry.domain.run_contracts import RunRequest
+from orrry.domain.validation import validate_safe_identifier
+from orrry.security.audit_logging import configure_logging
+from orrry.storage.artifact_store import ArtifactStore
+from orrry.storage.errors import ArtifactError, PersistenceError
+from orrry.storage.postgres_run_lock import AdvisoryRunLock
+from orrry.storage.postgres_run_repository import (
+    PostgresRunRepository,
+    connect_postgres_dict_rows,
     setup_database,
 )
-from orrry.sandbox import SandboxError
-from orrry.service import RunService
+from orrry.workspace.errors import SandboxError
 
 EXIT_OK = 0
 EXIT_VALIDATION_ERROR = 2
@@ -48,7 +44,7 @@ EXIT_RUNTIME_ERROR = 5
 EXIT_INTERRUPTED = 130
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_cli_parser() -> argparse.ArgumentParser:
     """Create the top-level CLI parser."""
     parser = argparse.ArgumentParser(
         prog="orrry",
@@ -145,11 +141,7 @@ def _require_dsn(config: EngineConfig) -> str:
     return dsn
 
 
-def _handle_validate(
-    config: EngineConfig,
-    request_path: Path,
-    stdout: TextIO,
-) -> int:
+def _handle_validate(config: EngineConfig, request_path: Path, stdout: TextIO) -> int:
     logger = configure_logging(
         level=config.log_level,
         log_format=config.log_format,
@@ -206,8 +198,8 @@ def _handle_migrate(config: EngineConfig, stdout: TextIO) -> int:
 def _handle_status(config: EngineConfig, run_id: str, stdout: TextIO, stderr: TextIO) -> int:
     safe_run = validate_safe_identifier(run_id, "run_id")
     dsn = _require_dsn(config)
-    with open_dict_connection(dsn) as conn:
-        record = RunStore(conn).get_run(safe_run)
+    with connect_postgres_dict_rows(dsn) as conn:
+        record = PostgresRunRepository(conn).get_run(safe_run)
     if record is None:
         stderr.write(f"Run not found: {safe_run}\n")
         return EXIT_PERSISTENCE_ERROR
@@ -243,8 +235,8 @@ def _handle_abandon(config: EngineConfig, run_id: str, stdout: TextIO) -> int:
         secrets=config.collect_secret_values(),
     )
     dsn = _require_dsn(config)
-    with AdvisoryRunLock(dsn), open_dict_connection(dsn) as conn:
-        record = RunStore(conn).abandon_run(safe_run)
+    with AdvisoryRunLock(dsn), connect_postgres_dict_rows(dsn) as conn:
+        record = PostgresRunRepository(conn).abandon_run(safe_run)
 
     logger.info(
         "Abandoned run and marked status CANCELLED",
@@ -267,14 +259,14 @@ def _handle_abandon(config: EngineConfig, run_id: str, stdout: TextIO) -> int:
 
 def _handle_run(config: EngineConfig, request_path: Path, stdout: TextIO) -> int:
     request = _load_request(request_path)
-    result = RunService(config).start_run(request)
+    result = RunOrchestrator(config).start_run(request)
     stdout.write(json.dumps(result.to_json_dict(), indent=2, sort_keys=True) + "\n")
     return EXIT_OK
 
 
 def _handle_resume(config: EngineConfig, run_id: str, stdout: TextIO) -> int:
     safe_run = validate_safe_identifier(run_id, "run_id")
-    result = RunService(config).resume_run(safe_run)
+    result = RunOrchestrator(config).resume_run(safe_run)
     stdout.write(json.dumps(result.to_json_dict(), indent=2, sort_keys=True) + "\n")
     return EXIT_OK
 
@@ -315,7 +307,7 @@ def main(
     err = sys.stderr if stderr is None else stderr
     if env_file is not None and "PYTEST_CURRENT_TEST" not in os.environ:
         load_env_file(env_file)
-    parser = build_parser()
+    parser = build_cli_parser()
 
     try:
         args = parser.parse_args(list(argv) if argv is not None else None)

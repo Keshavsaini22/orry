@@ -1,4 +1,4 @@
-"""Shared LangChain agent factory and Investigation structured output schemas."""
+"""Shared LangChain model/agent factory and Investigation/Implementation output schemas."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from pydantic import Field, field_validator
 
-from orrry.config import ConfigError, ModelConfig
-from orrry.models import StrictModel
+from orrry.config.engine import ConfigError, ModelConfig
+from orrry.domain.validation import StrictModel
 
-PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
 
 class InvestigationHypothesis(StrictModel):
@@ -83,15 +83,15 @@ class ImplementationOutput(StrictModel):
         return value
 
 
-def load_prompt(name: str) -> str:
-    """Load a versioned role prompt template from src/orrry/prompts/."""
+def load_prompt_template(name: str) -> str:
+    """Load a versioned role prompt template from src/orrry/ai/prompts/."""
     path = PROMPTS_DIR / f"{name}.md"
     if not path.is_file():
         raise ConfigError(f"Prompt template not found: {path}")
     return path.read_text(encoding="utf-8")
 
 
-def resolve_chat_model(
+def create_or_get_chat_model(
     model_config: ModelConfig,
     *,
     injected_model: BaseChatModel | None = None,
@@ -124,7 +124,7 @@ def resolve_chat_model(
     return init_chat_model(**kwargs)
 
 
-def build_role_agent(
+def create_structured_agent(
     *,
     name: str,
     model: BaseChatModel,

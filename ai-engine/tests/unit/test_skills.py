@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from orrry.skills import SkillError, load_approved_skills
+from orrry.ai import SkillError, load_approved_skills
 
 
 def test_load_approved_skills_returns_content_and_hashes(tmp_path: Path) -> None:

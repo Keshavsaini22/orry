@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-orrry = "orrry.cli:main"
+orrry = "orrry.app.cli:main"
 
 [build-system]
 requires = ["hatchling>=1.25"]

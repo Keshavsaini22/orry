@@ -12,8 +12,8 @@ from orrry.config import (
     load_engine_config,
     load_env_file,
     load_repository_profile,
-    redact_secrets,
 )
+from orrry.security import redact_secrets
 
 PINNED_IMAGE = (
     "registry.example.com/runtime/node@sha256:"

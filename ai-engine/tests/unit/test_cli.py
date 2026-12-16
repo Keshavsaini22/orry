@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from orrry.cli import (
+from orrry.app.cli import (
     EXIT_OK,
     EXIT_VALIDATION_ERROR,
     main,
@@ -129,7 +129,7 @@ def test_cli_run_delegates_to_run_service_and_prints_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from orrry.models import Outcome, ReproductionStatus, RunResult
+    from orrry.domain import Outcome, ReproductionStatus, RunResult
 
     config_path, request_path = _write_valid_fixtures(tmp_path)
     fake_result = RunResult(
@@ -141,7 +141,7 @@ def test_cli_run_delegates_to_run_service_and_prints_result(
         reproduction_status=ReproductionStatus.NOT_REPRODUCED,
     )
     monkeypatch.setattr(
-        "orrry.cli.RunService.start_run",
+        "orrry.app.cli.RunOrchestrator.start_run",
         lambda self, req: fake_result,
     )
 

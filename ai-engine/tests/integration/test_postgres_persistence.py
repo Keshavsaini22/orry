@@ -13,8 +13,8 @@ import pytest
 import yaml
 from langgraph.graph import END, START, StateGraph
 
-from orrry.cli import EXIT_OK, EXIT_PERSISTENCE_ERROR, main
-from orrry.models import (
+from orrry.app.cli import EXIT_OK, EXIT_PERSISTENCE_ERROR, main
+from orrry.domain import (
     Outcome,
     ReproductionStatus,
     RunRequest,
@@ -22,15 +22,15 @@ from orrry.models import (
     RunStatus,
     UsageSummary,
 )
-from orrry.persistence import (
+from orrry.storage import (
     AdvisoryRunLock,
     MigrationError,
+    PostgresRunRepository,
     RunConflictError,
     RunLockError,
-    RunStore,
     apply_migrations,
-    open_checkpointer,
-    open_dict_connection,
+    connect_postgres_dict_rows,
+    open_langgraph_postgres_checkpointer,
     setup_database,
 )
 
@@ -51,7 +51,7 @@ def _get_test_dsn() -> str:
 @pytest.fixture
 def pg_dsn() -> str:
     dsn = _get_test_dsn()
-    with open_dict_connection(dsn) as conn, conn.transaction():
+    with connect_postgres_dict_rows(dsn) as conn, conn.transaction():
         conn.execute(
             "DROP TABLE IF EXISTS runs, schema_migrations, "
             "checkpoints, checkpoint_blobs, checkpoint_writes, checkpoint_migrations CASCADE"
@@ -80,7 +80,7 @@ def test_migrations_are_idempotent_and_detect_tampering(pg_dsn: str, tmp_path: P
     sql_text = (MIGRATIONS_DIR / "001_runs.sql").read_text(encoding="utf-8")
     (mig_dir / "001_runs.sql").write_text(sql_text, encoding="utf-8")
 
-    with open_dict_connection(pg_dsn) as conn:
+    with connect_postgres_dict_rows(pg_dsn) as conn:
         assert apply_migrations(conn, mig_dir) == ["001_runs"]
         assert apply_migrations(conn, mig_dir) == []
 
@@ -111,8 +111,8 @@ def test_run_store_lifecycle_conflicts_and_reconciliation(pg_dsn: str) -> None:
     profile_hash = "d" * 64
     req = _sample_request("run-pg-1")
 
-    with open_dict_connection(pg_dsn) as conn:
-        store = RunStore(conn)
+    with connect_postgres_dict_rows(pg_dsn) as conn:
+        store = PostgresRunRepository(conn)
         created = store.create_run(req, profile_hash=profile_hash, base_commit="a" * 40)
         assert created.status == RunStatus.RUNNING
         assert created.base_commit == "a" * 40
@@ -176,7 +176,7 @@ def test_langgraph_postgres_saver_crash_and_resume(pg_dsn: str) -> None:
     config = {"configurable": {"thread_id": "run-pg-graph-1"}}
 
     # First process crashes mid-graph
-    with open_checkpointer(pg_dsn) as saver1:
+    with open_langgraph_postgres_checkpointer(pg_dsn) as saver1:
         graph1 = build_graph(saver1)
         with pytest.raises(RuntimeError, match="boom during investigation"):
             graph1.invoke({"steps": [], "finished": False}, config=config)
@@ -185,7 +185,7 @@ def test_langgraph_postgres_saver_crash_and_resume(pg_dsn: str) -> None:
 
     # Fresh connection / process resumes from PostgreSQL checkpoint without rerunning init
     crash_flag["crash"] = False
-    with open_checkpointer(pg_dsn) as saver2:
+    with open_langgraph_postgres_checkpointer(pg_dsn) as saver2:
         graph2 = build_graph(saver2)
         final_state = graph2.invoke(None, config=config)
 
@@ -214,8 +214,8 @@ def test_cli_migrate_status_and_abandon_end_to_end(
     assert migrate_out["checkpointer_ready"] is True
 
     # Seed a RUNNING run
-    with open_dict_connection(pg_dsn) as conn:
-        RunStore(conn).create_run(_sample_request("run-cli-1"), profile_hash="e" * 64)
+    with connect_postgres_dict_rows(pg_dsn) as conn:
+        PostgresRunRepository(conn).create_run(_sample_request("run-cli-1"), profile_hash="e" * 64)
 
     out2 = io.StringIO()
     err2 = io.StringIO()

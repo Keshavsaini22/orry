@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 
-from orrry.logging import configure_logging
+from orrry.security import configure_logging
 
 
 def test_json_logging_includes_correlation_fields_and_redacts_secrets() -> None:

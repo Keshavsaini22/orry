@@ -9,7 +9,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
-from orrry.persistence import MigrationError, discover_migrations
+from orrry.storage import MigrationError, discover_migrations
 
 
 class _DummyState(TypedDict):

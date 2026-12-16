@@ -8,11 +8,15 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from orrry.artifacts import ArtifactStore
 from orrry.config import RepositoryProfile
-from orrry.models import CheckStatus
-from orrry.sandbox import CommandOutput, DockerSandboxRunner
-from orrry.verification import validate_candidate_diff, verify_candidate
+from orrry.domain import CheckStatus
+from orrry.storage import ArtifactStore
+from orrry.workspace import (
+    CommandOutput,
+    DockerSandboxRunner,
+    validate_candidate_diff,
+    verify_candidate_patch_and_checks,
+)
 
 PINNED_NODE_IMAGE = "node@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a"
 
@@ -133,7 +137,7 @@ def test_verify_candidate_passes_when_red_to_green_and_required_checks_pass(
         ]
     )
 
-    outcome = verify_candidate(
+    outcome = verify_candidate_patch_and_checks(
         run_id="run-v1",
         attempt=1,
         candidate_dir=cand,
@@ -184,7 +188,7 @@ def test_verify_candidate_detects_zero_tests_and_tampered_frozen_artifact(
         ]
     )
 
-    zero_outcome = verify_candidate(
+    zero_outcome = verify_candidate_patch_and_checks(
         run_id="run-v2",
         attempt=1,
         candidate_dir=cand,
@@ -201,7 +205,7 @@ def test_verify_candidate_detects_zero_tests_and_tampered_frozen_artifact(
     # Tampered frozen artifact on disk is rejected before execution
     tampered_path = artifacts.resolve_artifact_path("run-v2", frozen_ref.relative_path)
     shutil.copyfile(cand / "src" / "app.ts", tampered_path)
-    tampered_outcome = verify_candidate(
+    tampered_outcome = verify_candidate_patch_and_checks(
         run_id="run-v2",
         attempt=2,
         candidate_dir=cand,

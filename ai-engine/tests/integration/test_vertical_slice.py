@@ -15,11 +15,11 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 
-from orrry.artifacts import ArtifactStore
 from orrry.config import EngineConfig, RepositoryProfile
-from orrry.models import Outcome, ReproductionStatus, RunRequest
-from orrry.sandbox import DockerSandboxRunner, SandboxError, remove_tree_force
-from orrry.workflow import VerticalSliceDeps, run_investigation_slice
+from orrry.domain import Outcome, ReproductionStatus, RunRequest
+from orrry.storage import ArtifactStore
+from orrry.workflow import WorkflowDependencies, run_bugfix_workflow
+from orrry.workspace import DockerSandboxRunner, SandboxError, remove_tree_force
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "synthetic_booking"
 SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
@@ -236,7 +236,7 @@ def test_vertical_slice_investigates_and_confirms_reproduction_in_docker() -> No
                 artifacts_dir=root / "artifacts",
                 skills_dir=SKILLS_DIR,
             )
-            deps = VerticalSliceDeps(
+            deps = WorkflowDependencies(
                 config=config,
                 artifacts=artifacts,
                 runner=runner,
@@ -245,9 +245,10 @@ def test_vertical_slice_investigates_and_confirms_reproduction_in_docker() -> No
                 allow_local_remote=True,
                 remote_override=f"file://{repo_dir}",
                 max_investigation_attempts=2,
+                stop_after_reproduction=True,
             )
 
-            result = run_investigation_slice(
+            result = run_bugfix_workflow(
                 req,
                 profile,
                 deps,
@@ -334,7 +335,7 @@ def test_evidence_gate_rejects_passing_test_and_falls_back_after_retries() -> No
                 scripted_responses=_attempt_messages() + _attempt_messages()
             )
             artifacts = ArtifactStore(root / "artifacts")
-            deps = VerticalSliceDeps(
+            deps = WorkflowDependencies(
                 config=EngineConfig(artifacts_dir=root / "artifacts", skills_dir=SKILLS_DIR),
                 artifacts=artifacts,
                 runner=runner,
@@ -343,9 +344,10 @@ def test_evidence_gate_rejects_passing_test_and_falls_back_after_retries() -> No
                 allow_local_remote=True,
                 remote_override=f"file://{repo_dir}",
                 max_investigation_attempts=2,
+                stop_after_reproduction=True,
             )
 
-            result = run_investigation_slice(req, profile, deps, checkpointer=InMemorySaver())
+            result = run_bugfix_workflow(req, profile, deps, checkpointer=InMemorySaver())
 
             assert result.outcome == Outcome.RESEARCH_COMPLETED
             assert result.reproduction_status == ReproductionStatus.NOT_REPRODUCED
@@ -386,7 +388,7 @@ def test_missing_information_without_hypotheses_emits_needs_human_input() -> Non
                     )
                 ]
             )
-            deps = VerticalSliceDeps(
+            deps = WorkflowDependencies(
                 config=EngineConfig(artifacts_dir=root / "artifacts", skills_dir=SKILLS_DIR),
                 artifacts=ArtifactStore(root / "artifacts"),
                 runner=runner,
@@ -395,9 +397,10 @@ def test_missing_information_without_hypotheses_emits_needs_human_input() -> Non
                 allow_local_remote=True,
                 remote_override=f"file://{repo_dir}",
                 max_investigation_attempts=1,
+                stop_after_reproduction=True,
             )
 
-            result = run_investigation_slice(req, profile, deps, checkpointer=InMemorySaver())
+            result = run_bugfix_workflow(req, profile, deps, checkpointer=InMemorySaver())
             assert result.outcome == Outcome.NEEDS_HUMAN_INPUT
             assert result.questions == ["Exact room state payload from logs"]
         finally:

@@ -17,10 +17,10 @@ from benchmarks.runner import (
     render_benchmark_markdown,
     run_benchmark_suite,
 )
-from orrry.artifacts import ArtifactStore
 from orrry.config import EngineConfig, RepositoryProfile
-from orrry.models import Outcome
-from orrry.sandbox import CommandOutput, DockerSandboxRunner
+from orrry.domain import Outcome
+from orrry.storage import ArtifactStore
+from orrry.workspace import CommandOutput, DockerSandboxRunner
 
 
 class _BenchScriptedModel(BaseChatModel):

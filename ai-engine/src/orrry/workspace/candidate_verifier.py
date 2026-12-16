@@ -8,24 +8,21 @@ from pathlib import Path
 
 from pydantic import Field
 
-from orrry.artifacts import ArtifactStore
-from orrry.config import RepositoryProfile, redact_secrets
-from orrry.models import (
-    ArtifactRef,
-    CheckResult,
-    CheckStatus,
+from orrry.config.repository_profile import RepositoryProfile
+from orrry.domain.run_contracts import ArtifactRef, CheckResult, CheckStatus
+from orrry.domain.validation import (
+    PROTECTED_CONFIG_NAMES,
     StrictModel,
+    is_within_allowed_write_paths,
 )
-from orrry.sandbox import (
-    DockerSandboxRunner,
+from orrry.security.secret_redaction import redact_secrets
+from orrry.storage.artifact_store import ArtifactStore
+from orrry.workspace.docker_runner import CommandOutput, DockerSandboxRunner
+from orrry.workspace.git_snapshot import (
     PinnedSnapshot,
-    create_workspace_copy,
-    remove_tree_force,
-)
-from orrry.tools import (
-    _PROTECTED_CONFIG_NAMES,
-    _is_within_allowed_write_paths,
     compute_git_diff,
+    copy_snapshot_to_writable_workspace,
+    remove_tree_force,
 )
 
 _ZERO_TESTS_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -54,6 +51,14 @@ def _has_zero_tests_output(stdout: str, stderr: str) -> bool:
     return any(pattern.search(combined) for pattern in _ZERO_TESTS_PATTERNS)
 
 
+def _classify_check_status(out: CommandOutput) -> CheckStatus:
+    if out.timed_out or _has_zero_tests_output(out.stdout, out.stderr):
+        return CheckStatus.ERROR
+    if out.exit_code != 0:
+        return CheckStatus.FAIL
+    return CheckStatus.PASS
+
+
 def validate_candidate_diff(
     *,
     candidate_dir: Path,
@@ -77,11 +82,11 @@ def validate_candidate_diff(
         if any(p in ("", ".", "..", ".git") for p in parts):
             violations.append(f"Disallowed path segment in diff: {rel}")
             continue
-        if Path(norm_rel).name in _PROTECTED_CONFIG_NAMES:
+        if Path(norm_rel).name in PROTECTED_CONFIG_NAMES:
             violations.append(f"Modified protected config/lockfile: {rel}")
         if norm_frozen and norm_rel == norm_frozen:
             violations.append(f"Modified frozen reproduction test: {rel}")
-        if not _is_within_allowed_write_paths(norm_rel, profile.allowed_write_paths):
+        if not is_within_allowed_write_paths(norm_rel, profile.allowed_write_paths):
             violations.append(f"Modified path outside allowed_write_paths: {rel}")
 
         target = candidate_dir / norm_rel
@@ -93,7 +98,30 @@ def validate_candidate_diff(
     return violations
 
 
-def verify_candidate(
+def _build_failure_outcome(
+    *,
+    candidate_hash: str,
+    patch_ref: str,
+    changed_files: list[str],
+    artifacts: list[ArtifactRef],
+    evidence_refs: list[str],
+    failure_reasons: list[str],
+    diff_text: str,
+) -> VerificationOutcome:
+    return VerificationOutcome(
+        passed=False,
+        candidate_hash=candidate_hash,
+        patch_ref=patch_ref,
+        changed_files=changed_files,
+        checks=[],
+        artifacts=artifacts,
+        evidence_refs=evidence_refs,
+        failure_reasons=failure_reasons,
+        diff_text=diff_text,
+    )
+
+
+def verify_candidate_patch_and_checks(
     *,
     run_id: str,
     attempt: int,
@@ -124,7 +152,6 @@ def verify_candidate(
 
     recorded_artifacts: list[ArtifactRef] = [patch_ref]
     evidence_refs: list[str] = [patch_ref.relative_path]
-    checks: list[CheckResult] = []
     failure_reasons = validate_candidate_diff(
         candidate_dir=candidate_dir,
         changed_files=changed_files,
@@ -132,24 +159,19 @@ def verify_candidate(
         profile=profile,
         frozen_repro_path=frozen_repro_path,
     )
-
     if failure_reasons:
-        return VerificationOutcome(
-            passed=False,
+        return _build_failure_outcome(
             candidate_hash=candidate_hash,
             patch_ref=patch_ref.relative_path,
             changed_files=changed_files,
-            checks=checks,
             artifacts=recorded_artifacts,
             evidence_refs=evidence_refs,
             failure_reasons=failure_reasons,
             diff_text=scrubbed_diff,
         )
 
-    # 1. Verify frozen reproduction artifact integrity and run red->green check in fresh copy.
     if not artifacts.verify_artifact(run_id, frozen_repro_artifact):
-        return VerificationOutcome(
-            passed=False,
+        return _build_failure_outcome(
             candidate_hash=candidate_hash,
             patch_ref=patch_ref.relative_path,
             changed_files=changed_files,
@@ -160,8 +182,7 @@ def verify_candidate(
         )
 
     if not profile.reproduction_runner:
-        return VerificationOutcome(
-            passed=False,
+        return _build_failure_outcome(
             candidate_hash=candidate_hash,
             patch_ref=patch_ref.relative_path,
             changed_files=changed_files,
@@ -171,6 +192,7 @@ def verify_candidate(
             diff_text=scrubbed_diff,
         )
 
+    checks: list[CheckResult] = []
     frozen_bytes = artifacts.read_bytes(run_id, frozen_repro_artifact.relative_path)
     repro_verify_ws = workspace_parent / f"verify_repro_{attempt}"
     if repro_verify_ws.exists():
@@ -182,7 +204,7 @@ def verify_candidate(
         base_commit="0" * 40,
         baseline_dir=candidate_dir,
     )
-    create_workspace_copy(cand_snapshot, repro_verify_ws)
+    copy_snapshot_to_writable_workspace(cand_snapshot, repro_verify_ws)
     try:
         dest_test = (repro_verify_ws / frozen_repro_path).resolve()
         if not dest_test.is_relative_to(repro_verify_ws.resolve()):
@@ -219,20 +241,15 @@ def verify_candidate(
     recorded_artifacts.append(repro_log_ref)
     evidence_refs.append(repro_log_ref.relative_path)
 
-    zero_tests = _has_zero_tests_output(repro_out.stdout, repro_out.stderr)
+    repro_status = _classify_check_status(repro_out)
     if repro_out.timed_out:
-        repro_status = CheckStatus.ERROR
         failure_reasons.append("Frozen reproduction test timed out against candidate.")
     elif repro_out.exit_code != 0:
-        repro_status = CheckStatus.FAIL
         failure_reasons.append(
             f"Frozen reproduction test failed against candidate (exit={repro_out.exit_code})."
         )
-    elif zero_tests:
-        repro_status = CheckStatus.ERROR
+    elif repro_status == CheckStatus.ERROR:
         failure_reasons.append("Frozen reproduction runner executed zero tests.")
-    else:
-        repro_status = CheckStatus.PASS
 
     checks.append(
         CheckResult(
@@ -245,7 +262,6 @@ def verify_candidate(
         )
     )
 
-    # 2. Run all profile checks independently against a clean :ro mount of candidate_dir.
     for check_cfg in profile.checks:
         out = runner.run_profile_check(
             run_id=run_id,
@@ -273,16 +289,7 @@ def verify_candidate(
         recorded_artifacts.append(log_ref)
         evidence_refs.append(log_ref.relative_path)
 
-        zero_in_check = _has_zero_tests_output(out.stdout, out.stderr)
-        if out.timed_out:
-            status = CheckStatus.ERROR
-        elif out.exit_code != 0:
-            status = CheckStatus.FAIL
-        elif zero_in_check:
-            status = CheckStatus.ERROR
-        else:
-            status = CheckStatus.PASS
-
+        status = _classify_check_status(out)
         if check_cfg.required and status != CheckStatus.PASS:
             failure_reasons.append(
                 f"Required check {check_cfg.name!r} did not pass "

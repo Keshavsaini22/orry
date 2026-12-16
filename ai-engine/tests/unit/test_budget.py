@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from orrry.budget import BudgetExceededError, BudgetTracker
 from orrry.config import BudgetConfig
-from orrry.models import UsageSummary
+from orrry.domain import UsageSummary
+from orrry.security import BudgetExceededError, RunBudgetEnforcer
 
 
 def test_budget_tracker_enforces_tool_cost_fix_hypothesis_and_time_limits() -> None:
     now = {"t": 100.0}
     updates: list[UsageSummary] = []
-    tracker = BudgetTracker(
+    tracker = RunBudgetEnforcer(
         BudgetConfig(
             max_active_minutes=1,
             max_tool_calls=2,
@@ -60,7 +60,7 @@ def test_budget_tracker_serializes_concurrent_tool_reservations() -> None:
         time.sleep(0.005)
         active_callbacks["n"] -= 1
 
-    tracker = BudgetTracker(BudgetConfig(max_tool_calls=50), on_update=_on_update)
+    tracker = RunBudgetEnforcer(BudgetConfig(max_tool_calls=50), on_update=_on_update)
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: tracker.reserve_tool_call(), range(20)))
 

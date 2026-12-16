@@ -9,12 +9,11 @@ from typing import Any
 import pytest
 import yaml
 
-from orrry.artifacts import ArtifactStore
+from orrry.app import RunOrchestrator
 from orrry.config import EngineConfig
-from orrry.models import Outcome, ReproductionStatus, RunRequest, RunResult, RunStatus, UsageSummary
-from orrry.persistence import WORKFLOW_VERSION, RunConflictError, RunRecord
-from orrry.sandbox import DockerSandboxRunner
-from orrry.service import RunService
+from orrry.domain import Outcome, ReproductionStatus, RunRequest, RunResult, RunStatus, UsageSummary
+from orrry.storage import WORKFLOW_VERSION, ArtifactStore, RunConflictError, RunRecord
+from orrry.workspace import DockerSandboxRunner
 
 PINNED_NODE_IMAGE = "node@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a"
 
@@ -126,11 +125,13 @@ def test_resume_repairs_stale_run_row_from_persisted_result_json(
                 update={"status": RunStatus.COMPLETED, "outcome": result.outcome}
             )
 
-    monkeypatch.setattr("orrry.service.AdvisoryRunLock", _DummyLock)
-    monkeypatch.setattr("orrry.service.open_dict_connection", lambda dsn: _DummyConn())
-    monkeypatch.setattr("orrry.service.RunStore", _FakeStore)
+    monkeypatch.setattr("orrry.app.run_orchestrator.AdvisoryRunLock", _DummyLock)
+    monkeypatch.setattr(
+        "orrry.app.run_orchestrator.connect_postgres_dict_rows", lambda dsn: _DummyConn()
+    )
+    monkeypatch.setattr("orrry.app.run_orchestrator.PostgresRunRepository", _FakeStore)
 
-    service = RunService(cfg, runner=DockerSandboxRunner(container_uid_gid="1000:1000"))
+    service = RunOrchestrator(cfg, runner=DockerSandboxRunner(container_uid_gid="1000:1000"))
     res = service.resume_run("run-svc-1")
     assert res.outcome == Outcome.RESEARCH_COMPLETED
     assert reconciled_calls == ["result.json"]
@@ -163,10 +164,12 @@ def test_resume_rejects_changed_profile_hash(
         def get_run(self, run_id: str) -> RunRecord:
             return record
 
-    monkeypatch.setattr("orrry.service.AdvisoryRunLock", _DummyLock)
-    monkeypatch.setattr("orrry.service.open_dict_connection", lambda dsn: _DummyConn())
-    monkeypatch.setattr("orrry.service.RunStore", _FakeStore)
+    monkeypatch.setattr("orrry.app.run_orchestrator.AdvisoryRunLock", _DummyLock)
+    monkeypatch.setattr(
+        "orrry.app.run_orchestrator.connect_postgres_dict_rows", lambda dsn: _DummyConn()
+    )
+    monkeypatch.setattr("orrry.app.run_orchestrator.PostgresRunRepository", _FakeStore)
 
-    service = RunService(cfg, runner=DockerSandboxRunner(container_uid_gid="1000:1000"))
+    service = RunOrchestrator(cfg, runner=DockerSandboxRunner(container_uid_gid="1000:1000"))
     with pytest.raises(RunConflictError, match="profile changed"):
         service.resume_run("run-svc-1")

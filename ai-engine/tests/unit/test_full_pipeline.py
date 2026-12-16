@@ -13,11 +13,11 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 
-from orrry.artifacts import ArtifactStore
 from orrry.config import EngineConfig, RepositoryProfile
-from orrry.models import Outcome, ReproductionStatus, ReviewVerdict, RunRequest
-from orrry.sandbox import CommandOutput, DockerSandboxRunner
-from orrry.workflow import WorkflowDeps, run_workflow
+from orrry.domain import Outcome, ReproductionStatus, ReviewVerdict, RunRequest
+from orrry.storage import ArtifactStore
+from orrry.workflow import WorkflowDependencies, run_bugfix_workflow
+from orrry.workspace import CommandOutput, DockerSandboxRunner
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "synthetic_booking"
 SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
@@ -335,7 +335,7 @@ def test_full_pipeline_produces_verified_candidate_after_review_retry(tmp_path: 
         )
 
     artifacts = ArtifactStore(tmp_path / "artifacts")
-    deps = WorkflowDeps(
+    deps = WorkflowDependencies(
         config=EngineConfig(artifacts_dir=tmp_path / "artifacts", skills_dir=SKILLS_DIR),
         artifacts=artifacts,
         runner=runner,
@@ -345,7 +345,7 @@ def test_full_pipeline_produces_verified_candidate_after_review_retry(tmp_path: 
         remote_override=f"file://{repo_dir}",
     )
 
-    result = run_workflow(
+    result = run_bugfix_workflow(
         _request("run-full-1", sha),
         _profile(),
         deps,
@@ -451,7 +451,7 @@ def test_mismatched_review_candidate_hash_blocks_verified_candidate(tmp_path: Pa
             ],
         )
 
-    deps = WorkflowDeps(
+    deps = WorkflowDependencies(
         config=EngineConfig(artifacts_dir=tmp_path / "artifacts", skills_dir=SKILLS_DIR),
         artifacts=ArtifactStore(tmp_path / "artifacts"),
         runner=runner,
@@ -461,7 +461,7 @@ def test_mismatched_review_candidate_hash_blocks_verified_candidate(tmp_path: Pa
         remote_override=f"file://{repo_dir}",
     )
 
-    result = run_workflow(
+    result = run_bugfix_workflow(
         _request("run-full-2", sha),
         _profile(),
         deps,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-from orrry.agents.factory import InvestigationOutput, build_role_agent, resolve_chat_model
+from orrry.ai import InvestigationOutput, create_or_get_chat_model, create_structured_agent
 from orrry.config import ConfigError, ModelConfig
 
 
@@ -22,12 +22,12 @@ def test_resolve_chat_model_google_genai_uses_api_key_env_var(
         api_key_env_var="GEMINI_API_KEY",
     )
 
-    model = resolve_chat_model(cfg)
+    model = create_or_get_chat_model(cfg)
     assert isinstance(model, ChatGoogleGenerativeAI)
     assert model.model == "gemini-2.5-flash"
     assert model.max_output_tokens == 2048
 
-    agent = build_role_agent(
+    agent = create_structured_agent(
         name="investigation_agent",
         model=model,
         tools=[],
@@ -43,10 +43,10 @@ def test_resolve_chat_model_fails_closed_when_env_var_or_model_missing(
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     with pytest.raises(ConfigError, match="not configured"):
-        resolve_chat_model(ModelConfig())
+        create_or_get_chat_model(ModelConfig())
 
     with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
-        resolve_chat_model(
+        create_or_get_chat_model(
             ModelConfig(
                 provider="google_genai",
                 model_name="gemini-2.5-flash",

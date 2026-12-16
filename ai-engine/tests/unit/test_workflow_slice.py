@@ -13,11 +13,11 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 
-from orrry.artifacts import ArtifactStore
 from orrry.config import EngineConfig, RepositoryProfile
-from orrry.models import Outcome, ReproductionStatus, RunRequest
-from orrry.sandbox import CommandOutput, DockerSandboxRunner
-from orrry.workflow import VerticalSliceDeps, run_investigation_slice
+from orrry.domain import Outcome, ReproductionStatus, RunRequest
+from orrry.storage import ArtifactStore
+from orrry.workflow import WorkflowDependencies, run_bugfix_workflow
+from orrry.workspace import CommandOutput, DockerSandboxRunner
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "synthetic_booking"
 SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
@@ -215,7 +215,7 @@ def test_vertical_slice_reproduces_and_freezes_evidence(tmp_path: Path) -> None:
     )
 
     artifacts = ArtifactStore(tmp_path / "artifacts")
-    deps = VerticalSliceDeps(
+    deps = WorkflowDependencies(
         config=EngineConfig(artifacts_dir=tmp_path / "artifacts", skills_dir=SKILLS_DIR),
         artifacts=artifacts,
         runner=runner,
@@ -223,9 +223,10 @@ def test_vertical_slice_reproduces_and_freezes_evidence(tmp_path: Path) -> None:
         model=model,
         allow_local_remote=True,
         remote_override=f"file://{repo_dir}",
+        stop_after_reproduction=True,
     )
 
-    result = run_investigation_slice(
+    result = run_bugfix_workflow(
         _request("run-unit-v1", sha),
         _profile(),
         deps,
@@ -289,7 +290,7 @@ def test_vertical_slice_retries_when_gate_passes_and_falls_back(tmp_path: Path) 
         ]
 
     model = _ScriptedModel(responses=_attempt_msgs() + _attempt_msgs())
-    deps = VerticalSliceDeps(
+    deps = WorkflowDependencies(
         config=EngineConfig(artifacts_dir=tmp_path / "artifacts", skills_dir=SKILLS_DIR),
         artifacts=ArtifactStore(tmp_path / "artifacts"),
         runner=runner,
@@ -298,9 +299,10 @@ def test_vertical_slice_retries_when_gate_passes_and_falls_back(tmp_path: Path) 
         allow_local_remote=True,
         remote_override=f"file://{repo_dir}",
         max_investigation_attempts=2,
+        stop_after_reproduction=True,
     )
 
-    result = run_investigation_slice(
+    result = run_bugfix_workflow(
         _request("run-unit-v2", sha),
         _profile(),
         deps,

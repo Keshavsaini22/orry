@@ -1,4 +1,4 @@
-"""Run lifecycle service coordinating locks, persistence, runner, and workflow."""
+"""Run lifecycle orchestrator coordinating advisory locks, persistence, runner, and workflow."""
 
 from __future__ import annotations
 
@@ -14,36 +14,34 @@ from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 
-from orrry.artifacts import ArtifactStore
-from orrry.budget import BudgetTracker
-from orrry.config import (
-    ConfigError,
-    EngineConfig,
-    RepositoryProfile,
-    load_repository_profile,
-)
-from orrry.logging import configure_logging
-from orrry.models import RunRequest, RunResult, RunStatus, UsageSummary, validate_safe_identifier
-from orrry.persistence import (
+from orrry.config.engine import ConfigError, EngineConfig
+from orrry.config.repository_profile import RepositoryProfile, load_repository_profile
+from orrry.domain.run_contracts import RunRequest, RunResult, RunStatus, UsageSummary
+from orrry.domain.validation import validate_safe_identifier
+from orrry.security.audit_logging import configure_logging
+from orrry.security.budget_guard import RunBudgetEnforcer
+from orrry.storage.artifact_store import ArtifactStore
+from orrry.storage.errors import PersistenceError, RunConflictError
+from orrry.storage.postgres_run_lock import AdvisoryRunLock
+from orrry.storage.postgres_run_repository import (
     WORKFLOW_VERSION,
-    AdvisoryRunLock,
-    PersistenceError,
-    RunConflictError,
-    RunStore,
-    open_checkpointer,
-    open_dict_connection,
+    PostgresRunRepository,
+    connect_postgres_dict_rows,
+    open_langgraph_postgres_checkpointer,
 )
-from orrry.sandbox import (
-    DockerSandboxRunner,
-    create_workspace_copy,
-    prepare_pinned_snapshot,
+from orrry.workflow.graph import run_bugfix_workflow
+from orrry.workflow.state import WorkflowDependencies
+from orrry.workspace.docker_runner import DockerSandboxRunner
+from orrry.workspace.git_snapshot import (
+    PinnedSnapshot,
+    clone_and_pin_snapshot,
+    copy_snapshot_to_writable_workspace,
     remove_tree_force,
 )
-from orrry.workflow import WorkflowDeps, run_workflow
 
 
 @contextmanager
-def _sigterm_as_interrupt() -> Iterator[None]:
+def convert_sigterm_to_interrupt() -> Iterator[None]:
     """Convert SIGTERM to KeyboardInterrupt on the main thread for clean shutdown."""
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -61,8 +59,8 @@ def _sigterm_as_interrupt() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
-class RunService:
-    """Orchestrates exclusive run execution, validation, recovery, and cleanup."""
+class RunOrchestrator:
+    """Orchestrates exclusive run execution, validation, crash recovery, and cleanup."""
 
     def __init__(
         self,
@@ -98,15 +96,15 @@ class RunService:
             )
         return dsn
 
-    def _make_deps(
+    def _make_dependencies(
         self,
         *,
         artifacts: ArtifactStore,
-        run_store: RunStore,
-        budget: BudgetTracker,
+        run_store: PostgresRunRepository,
+        budget: RunBudgetEnforcer,
         lock: AdvisoryRunLock,
-    ) -> WorkflowDeps:
-        return WorkflowDeps(
+    ) -> WorkflowDependencies:
+        return WorkflowDependencies(
             config=self.config,
             artifacts=artifacts,
             runner=self.runner,
@@ -139,7 +137,7 @@ class RunService:
         if not baseline_path.is_dir():
             if run_work_dir.exists():
                 remove_tree_force(run_work_dir)
-            snapshot = prepare_pinned_snapshot(
+            snapshot = clone_and_pin_snapshot(
                 repository_id=profile.repository_id,
                 remote=self.remote_override or profile.remote,
                 base_branch=profile.base_branch,
@@ -150,8 +148,6 @@ class RunService:
                 hide_future_commits=True,
             )
         else:
-            from orrry.sandbox import PinnedSnapshot
-
             snapshot = PinnedSnapshot(
                 repository_id=profile.repository_id,
                 base_branch=profile.base_branch,
@@ -161,7 +157,7 @@ class RunService:
 
         repro_str = state_values.get("reproduction_dir")
         if repro_str and not Path(repro_str).is_dir():
-            repro_dir = create_workspace_copy(snapshot, Path(repro_str))
+            repro_dir = copy_snapshot_to_writable_workspace(snapshot, Path(repro_str))
             frozen_path = state_values.get("frozen_repro_path")
             frozen_art = state_values.get("frozen_repro_artifact")
             if frozen_path and frozen_art:
@@ -174,7 +170,7 @@ class RunService:
 
         cand_str = state_values.get("candidate_dir")
         if cand_str and not Path(cand_str).is_dir():
-            cand_dir = create_workspace_copy(snapshot, Path(cand_str))
+            cand_dir = copy_snapshot_to_writable_workspace(snapshot, Path(cand_str))
             patch_ref = state_values.get("patch_ref")
             if patch_ref:
                 patch_bytes = artifacts.read_bytes(request.run_id, patch_ref)
@@ -191,12 +187,12 @@ class RunService:
         self,
         *,
         run_id: str,
-        run_store: RunStore,
-        budget: BudgetTracker,
+        run_store: PostgresRunRepository,
+        budget: RunBudgetEnforcer,
         fn: Callable[[], RunResult],
     ) -> RunResult:
         try:
-            with _sigterm_as_interrupt():
+            with convert_sigterm_to_interrupt():
                 return fn()
         except (KeyboardInterrupt, Exception):
             run_store.update_run(
@@ -217,8 +213,8 @@ class RunService:
 
         with AdvisoryRunLock(dsn) as lock:
             self.runner.verify_no_orphans()
-            with open_dict_connection(dsn) as conn:
-                run_store = RunStore(conn)
+            with connect_postgres_dict_rows(dsn) as conn:
+                run_store = PostgresRunRepository(conn)
                 run_store.create_run(
                     request,
                     profile_hash=profile_hash,
@@ -232,8 +228,8 @@ class RunService:
                         usage=usage,
                     )
 
-                budget = BudgetTracker(self.config.budgets, on_update=_persist_usage)
-                deps = self._make_deps(
+                budget = RunBudgetEnforcer(self.config.budgets, on_update=_persist_usage)
+                deps = self._make_dependencies(
                     artifacts=artifacts,
                     run_store=run_store,
                     budget=budget,
@@ -241,8 +237,8 @@ class RunService:
                 )
 
                 def _run() -> RunResult:
-                    with open_checkpointer(dsn) as saver:
-                        return run_workflow(
+                    with open_langgraph_postgres_checkpointer(dsn) as saver:
+                        return run_bugfix_workflow(
                             request,
                             profile,
                             deps,
@@ -263,13 +259,12 @@ class RunService:
         dsn = self._require_dsn()
         artifacts = ArtifactStore(self.config.artifacts_dir)
 
-        with AdvisoryRunLock(dsn) as lock, open_dict_connection(dsn) as conn:
-            run_store = RunStore(conn)
+        with AdvisoryRunLock(dsn) as lock, connect_postgres_dict_rows(dsn) as conn:
+            run_store = PostgresRunRepository(conn)
             record = run_store.get_run(safe_run)
             if record is None:
                 raise PersistenceError(f"Run not found: {safe_run!r}")
 
-            # Repair stale run row if terminal result.json was already durably persisted.
             result_path = artifacts.run_dir(safe_run) / "result.json"
             if result_path.is_file():
                 existing_result = RunResult.model_validate(
@@ -298,21 +293,19 @@ class RunService:
                     "refusing incompatible resume"
                 )
 
-            # Reconcile runner orphans for this run before resuming.
             self.runner.cleanup_orphans(safe_run)
             self.runner.verify_no_orphans()
-
             run_store.update_run(safe_run, status=RunStatus.RUNNING)
 
             def _persist_usage(usage: UsageSummary) -> None:
                 run_store.update_run(safe_run, status=RunStatus.RUNNING, usage=usage)
 
-            budget = BudgetTracker(
+            budget = RunBudgetEnforcer(
                 self.config.budgets,
                 initial_usage=record.usage,
                 on_update=_persist_usage,
             )
-            deps = self._make_deps(
+            deps = self._make_dependencies(
                 artifacts=artifacts,
                 run_store=run_store,
                 budget=budget,
@@ -320,7 +313,7 @@ class RunService:
             )
 
             def _resume() -> RunResult:
-                with open_checkpointer(dsn) as saver:
+                with open_langgraph_postgres_checkpointer(dsn) as saver:
                     ckpt = saver.get_tuple({"configurable": {"thread_id": safe_run}})
                     if ckpt is not None and isinstance(ckpt.checkpoint, dict):
                         channel_values = ckpt.checkpoint.get("channel_values", {})
@@ -331,7 +324,7 @@ class RunService:
                                 profile=profile,
                                 artifacts=artifacts,
                             )
-                    return run_workflow(
+                    return run_bugfix_workflow(
                         record.request,
                         profile,
                         deps,

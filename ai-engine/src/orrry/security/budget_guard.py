@@ -1,4 +1,4 @@
-"""Shared persistent usage and execution budget enforcement."""
+"""Thread-safe persistent execution budget enforcement across run retries."""
 
 from __future__ import annotations
 
@@ -6,15 +6,15 @@ import threading
 import time
 from collections.abc import Callable
 
-from orrry.config import BudgetConfig
-from orrry.models import UsageSummary
+from orrry.config.engine import BudgetConfig
+from orrry.domain.run_contracts import UsageSummary
 
 
 class BudgetExceededError(RuntimeError):
     """Raised when a configured run budget limit is reached."""
 
 
-class BudgetTracker:
+class RunBudgetEnforcer:
     """Enforces pre-call reservations and cumulative limits across a run."""
 
     def __init__(
@@ -52,6 +52,7 @@ class BudgetTracker:
             self._on_update(self.snapshot())
 
     def check_time_budget(self) -> None:
+        """Raise BudgetExceededError if elapsed active time exceeds max_active_minutes."""
         snap = self.snapshot()
         max_seconds = self._limits.max_active_minutes * 60.0
         if snap.active_seconds > max_seconds:

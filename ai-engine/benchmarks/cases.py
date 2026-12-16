@@ -5,7 +5,7 @@ from __future__ import annotations
 from pydantic import Field
 
 from orrry.config import CheckConfig
-from orrry.models import IssueInput, Outcome, StrictModel
+from orrry.domain import IssueInput, Outcome, StrictModel
 
 DEFAULT_NODE_IMAGE = "node@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a"
 

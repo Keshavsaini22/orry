@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from orrry.artifacts import ArtifactError, ArtifactStore
-from orrry.cli import EXIT_OK, main
-from orrry.service import _sigterm_as_interrupt
+from orrry.app.cli import EXIT_OK, main
+from orrry.app.run_orchestrator import convert_sigterm_to_interrupt
+from orrry.storage import ArtifactError, ArtifactStore
 
 
 def test_prune_expired_runs_respects_cutoff_symlinks_and_dry_run(tmp_path: Path) -> None:
@@ -90,6 +90,6 @@ def test_cli_prune_artifacts_dry_run_and_delete(tmp_path: Path) -> None:
 
 def test_sigterm_guard_converts_sigterm_to_keyboard_interrupt_and_restores_handler() -> None:
     before = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(KeyboardInterrupt), _sigterm_as_interrupt():
+    with pytest.raises(KeyboardInterrupt), convert_sigterm_to_interrupt():
         os.kill(os.getpid(), signal.SIGTERM)
     assert signal.getsignal(signal.SIGTERM) == before

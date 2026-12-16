@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from orrry.models import StrictModel, validate_relative_path
+from orrry.domain.validation import StrictModel, validate_relative_path
 
 DEFAULT_MAX_SKILL_BYTES = 65536
 

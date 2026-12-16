@@ -1,4 +1,4 @@
-"""Structured logging with secret redaction and correlation fields."""
+"""Structured logging formatters with correlation fields and secret scrubbing."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, Literal, TextIO
 
-from orrry.config import redact_secrets
+from orrry.security.secret_redaction import redact_secrets
 
 CORRELATION_FIELDS: tuple[str, ...] = (
     "run_id",
@@ -19,6 +19,16 @@ CORRELATION_FIELDS: tuple[str, ...] = (
     "error_class",
     "model_usage",
 )
+
+
+def _redact_value(value: Any, secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value, secrets)
+    if isinstance(value, dict):
+        return {str(k): _redact_value(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(item, secrets) for item in value]
+    return value
 
 
 class RedactingJsonFormatter(logging.Formatter):
@@ -68,16 +78,6 @@ class RedactingTextFormatter(logging.Formatter):
         if record.exc_info:
             rendered += "\n" + redact_secrets(self.formatException(record.exc_info), self._secrets)
         return rendered
-
-
-def _redact_value(value: Any, secrets: tuple[str, ...]) -> Any:
-    if isinstance(value, str):
-        return redact_secrets(value, secrets)
-    if isinstance(value, dict):
-        return {str(k): _redact_value(v, secrets) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_value(item, secrets) for item in value]
-    return value
 
 
 def configure_logging(

@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 
 from orrry.config import RepositoryProfile
-from orrry.sandbox import (
+from orrry.workspace import (
     DockerSandboxRunner,
     SandboxError,
     SandboxSecurityError,
-    create_workspace_copy,
-    prepare_pinned_snapshot,
+    clone_and_pin_snapshot,
+    copy_snapshot_to_writable_workspace,
     remove_tree_force,
 )
 
@@ -100,7 +100,7 @@ def test_pinned_snapshot_strips_remotes_and_hides_future_commits(tmp_path: Path)
     repo_dir, buggy_sha, fix_sha = _create_git_fixture_with_future_fix(tmp_path)
     snap_root = tmp_path / "run-snap"
 
-    snapshot = prepare_pinned_snapshot(
+    snapshot = clone_and_pin_snapshot(
         repository_id="synthetic-booking",
         remote=f"file://{repo_dir}",
         base_branch="main",
@@ -125,7 +125,7 @@ def test_pinned_snapshot_strips_remotes_and_hides_future_commits(tmp_path: Path)
         assert cat.returncode != 0
 
         # Writable copy preserves source at buggy commit.
-        repro_ws = create_workspace_copy(snapshot, tmp_path / "repro")
+        repro_ws = copy_snapshot_to_writable_workspace(snapshot, tmp_path / "repro")
         assert "room.availableBeds <= 0" in (repro_ws / "src" / "booking.ts").read_text(
             encoding="utf-8"
         )
@@ -145,7 +145,7 @@ def test_docker_sandbox_runs_fixture_enforces_security_and_kills_timeouts(
         ws_root = Path(tmp_dir_str)
         repo_dir, buggy_sha, _ = _create_git_fixture_with_future_fix(ws_root)
         snap_root = ws_root / "run-docker"
-        snapshot = prepare_pinned_snapshot(
+        snapshot = clone_and_pin_snapshot(
             repository_id="synthetic-booking",
             remote=f"file://{repo_dir}",
             base_branch="main",
@@ -168,7 +168,7 @@ def test_docker_sandbox_runs_fixture_enforces_security_and_kills_timeouts(
             assert unit_res.timed_out is False
 
             # 2. Reproduction test demonstrates the bug deterministically on baseline.
-            repro_ws = create_workspace_copy(snapshot, ws_root / "repro-ws")
+            repro_ws = copy_snapshot_to_writable_workspace(snapshot, ws_root / "repro-ws")
             repro_test = repro_ws / "tests" / "repro.test.ts"
             repro_test.write_text(
                 'import assert from "node:assert/strict";\n'

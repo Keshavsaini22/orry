@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from orrry.artifacts import ArtifactError, ArtifactStore
+from orrry.storage import ArtifactError, ArtifactStore
 
 
 def test_artifact_write_verify_and_permissions(tmp_path: Path) -> None:
