@@ -92,6 +92,8 @@ class GuardedToolExecutor:
         secrets_to_redact: Iterable[str] = (),
         logger: logging.Logger | None = None,
         lock_health_check: Callable[[], bool] | None = None,
+        generation: int | None = None,
+        artifact_prefix: str = "",
     ) -> None:
         self.run_id = run_id
         self.role = role
@@ -107,6 +109,8 @@ class GuardedToolExecutor:
         self.secrets = tuple(secrets_to_redact)
         self.logger = logger or logging.getLogger("orrry.tools")
         self.lock_health_check = lock_health_check
+        self.generation = generation
+        self.artifact_prefix = artifact_prefix
         self._lock = threading.Lock()
         self.audit_log: list[ToolAuditEntry] = []
         self.evidence_refs: list[str] = []
@@ -134,7 +138,7 @@ class GuardedToolExecutor:
             self.run_id,
             artifact_id=f"{kind}-{call_id}",
             kind=kind,
-            relative_path=f"evidence/{call_id}_{filename}",
+            relative_path=f"{self.artifact_prefix}evidence/{call_id}_{filename}",
             text=scrubbed,
         )
         with self._lock:

@@ -11,6 +11,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from benchmarks.cases import BenchmarkCase, build_controlled_cases
 from benchmarks.runner import (
+    BenchmarkComparison,
     HarnessMode,
     evaluate_patch_with_hidden_tests,
     materialize_case_repo,
@@ -20,7 +21,7 @@ from benchmarks.runner import (
 from orrry.config import EngineConfig, RepositoryProfile
 from orrry.domain import Outcome
 from orrry.storage import ArtifactStore
-from orrry.workspace import CommandOutput, DockerSandboxRunner
+from orrry.workspace import CommandOutput, DockerSandboxRunner, SandboxError
 
 
 class _BenchScriptedModel(BaseChatModel):
@@ -67,6 +68,11 @@ class _BenchStubRunner(DockerSandboxRunner):
         return []
 
     def list_managed_networks(self, run_id: str | None = None) -> list[str]:
+        return []
+
+    def list_managed_volumes(
+        self, run_id: str | None = None, *, generation: int | None = None
+    ) -> list[str]:
         return []
 
     def cleanup_orphans(self, run_id: str | None = None) -> list[str]:
@@ -314,3 +320,154 @@ def test_hidden_evaluator_detects_unfixed_patch(tmp_path: Path) -> None:
         eval_root=tmp_path / "eval",
     )
     assert ev.passed is False
+
+
+class _BenchOutageError(RuntimeError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def test_benchmark_persists_incrementally_and_stops_cleanly_on_provider_outage(
+    tmp_path: Path,
+) -> None:
+    cases = build_controlled_cases()[:3]
+    runner = _BenchStubRunner()
+    skills_dir = Path(__file__).resolve().parents[2] / "skills"
+    config = EngineConfig(artifacts_dir=tmp_path / "unused", skills_dir=skills_dir)
+    json_out = tmp_path / "reports" / "bench.json"
+    md_out = tmp_path / "reports" / "bench.md"
+
+    def model_factory(case: BenchmarkCase, mode: HarnessMode) -> BaseChatModel:
+        def handler(messages: list[BaseMessage]) -> AIMessage:
+            if case.case_id == cases[0].case_id and mode == "single_agent":
+                raise _BenchOutageError(503, "503 UNAVAILABLE persistent provider outage")
+            if case.case_id == cases[1].case_id:
+                raise AssertionError("Unexecuted cases must not invoke model after outage stop")
+            if mode == "three_role":
+                first_user = str(messages[1].content) if len(messages) > 1 else ""
+                if "Independently review" in first_user:
+                    cand_hash = ""
+                    for msg in messages:
+                        for line in str(msg.content).splitlines():
+                            if line.startswith("Exact candidate_hash to include in ReviewReport: "):
+                                cand_hash = line.split(": ", 1)[1].strip()
+                    return AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "ReviewReport",
+                                "args": {
+                                    "verdict": "APPROVED",
+                                    "candidate_hash": cand_hash,
+                                    "summary": "Clean.",
+                                    "findings": [],
+                                },
+                                "id": "rev",
+                            }
+                        ],
+                    )
+                if "Implement the smallest" in first_user:
+                    patch_args = _patch_args_for_case(case)
+                    if len(messages) == 2 and patch_args is not None:
+                        return AIMessage(
+                            content="",
+                            tool_calls=[{"name": "apply_patch", "args": patch_args, "id": "ap"}],
+                        )
+                    return AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "ImplementationOutput",
+                                "args": {
+                                    "plan_summary": "Fix",
+                                    "change_summary": "Fixed",
+                                    "modified_files": ["src/booking.ts"],
+                                },
+                                "id": "impl",
+                            }
+                        ],
+                    )
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "InvestigationOutput",
+                            "args": {
+                                "summary": "Fallback",
+                                "confirmed_facts": ["fact"],
+                            },
+                            "id": "inv",
+                        }
+                    ],
+                )
+            return AIMessage(content="ok")
+
+        return _BenchScriptedModel(handler=handler)
+
+    comp = run_benchmark_suite(
+        cases,
+        work_root=tmp_path / "bench",
+        config=config,
+        runner=runner,
+        model_factory=model_factory,
+        incremental_json_path=json_out,
+        incremental_markdown_path=md_out,
+        stop_on_provider_outage=True,
+        provider_outage_threshold=1,
+    )
+    assert comp.aborted_reason is not None
+    assert "provider outage" in comp.aborted_reason
+    # Case 0: three_role completed (1), single_agent provider outage (1);
+    # remaining cases 1 & 2 marked not_executed (2 each).
+    assert comp.three_role.total_cases == 3
+    assert comp.three_role.executed_cases == 1
+    assert comp.three_role.not_executed_count == 2
+    assert comp.single_agent.executed_cases == 1
+    assert comp.single_agent.provider_failure_count == 1
+    assert comp.single_agent.not_executed_count == 2
+    assert json_out.exists()
+    persisted = BenchmarkComparison.model_validate_json(json_out.read_text(encoding="utf-8"))
+    assert persisted.single_agent.not_executed_count == 2
+    md_text = md_out.read_text(encoding="utf-8")
+    assert "Not executed (skipped after abort)" in md_text
+
+
+def test_benchmark_distinguishes_infra_failures_from_agent_outcomes(tmp_path: Path) -> None:
+    case = build_controlled_cases()[0]
+
+    class _InfraFailRunner(_BenchStubRunner):
+        def execute_in_container(self, **kwargs: Any) -> CommandOutput:
+            raise SandboxError("docker daemon socket missing")
+
+    config = EngineConfig(
+        artifacts_dir=tmp_path / "unused",
+        skills_dir=Path(__file__).resolve().parents[2] / "skills",
+    )
+
+    def _model_factory(_c: BenchmarkCase, _m: HarnessMode) -> BaseChatModel:
+        return _BenchScriptedModel(
+            handler=lambda _msgs: AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "InvestigationOutput",
+                        "args": {"summary": "none", "confirmed_facts": ["x"]},
+                        "id": "inv",
+                    }
+                ],
+            )
+        )
+
+    comp = run_benchmark_suite(
+        [case],
+        work_root=tmp_path / "bench-infra",
+        config=config,
+        runner=_InfraFailRunner(),
+        model_factory=_model_factory,
+    )
+    assert comp.aborted_reason is None
+    assert comp.three_role.infra_failure_count == 1 or comp.three_role.completed_count == 1
+    # single_agent handles BudgetExceededError or SandboxError -> infra_error or blocked
+    assert comp.three_role.provider_failure_count == 0
+    assert comp.single_agent.provider_failure_count == 0

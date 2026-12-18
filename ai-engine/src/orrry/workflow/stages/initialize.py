@@ -21,10 +21,13 @@ def run_initialize_stage(state: WorkflowState, deps: WorkflowDependencies) -> di
     """Prepare read-only pinned baseline, writable reproduction workspace, and manifest."""
     request = RunRequest.model_validate(state["request"])
     profile = RepositoryProfile.model_validate(state["profile"])
-    run_work_dir = deps.workspace_root.resolve() / request.run_id
+    run_work_dir = deps.run_workspace_dir(request.run_id)
     logger = deps.require_logger()
 
-    deps.runner.verify_no_orphans(request.run_id)
+    if deps.execution_generation is not None:
+        deps.runner.verify_no_orphans(request.run_id, generation=deps.execution_generation)
+    else:
+        deps.runner.verify_no_orphans(request.run_id)
     _, skill_manifest = load_approved_skills(deps.config.skills_dir, profile.skills)
 
     if (run_work_dir / "baseline").exists():
@@ -41,23 +44,34 @@ def run_initialize_stage(state: WorkflowState, deps: WorkflowDependencies) -> di
         hide_future_commits=True,
     )
     repro_dir = copy_snapshot_to_writable_workspace(snapshot, run_work_dir / "reproduction")
+    trusted_roots = [snapshot.baseline_dir]
+    if deps.config.profiles_dir.is_dir():
+        trusted_roots.append(deps.config.profiles_dir)
+    deps.runner.bind_compose_context(
+        artifacts_root=deps.artifacts.root_dir,
+        trusted_roots=trusted_roots,
+    )
 
     manifest_ref = deps.artifacts.write_json(
         request.run_id,
         artifact_id="run-manifest",
         kind="manifest",
-        relative_path="manifest.json",
+        relative_path=deps.artifact_relpath("manifest.json"),
         payload={
             "workflow_version": WORKFLOW_VERSION,
             "request_hash": request.canonical_hash(),
             "profile_hash": profile.canonical_hash(),
+            "sandbox_mode": profile.sandbox_mode,
             "base_commit": snapshot.base_commit,
+            "execution_generation": deps.execution_generation,
             "skill_manifest": skill_manifest,
         },
         allow_overwrite=True,
     )
 
-    if deps.run_store is not None:
+    if deps.base_commit_updater is not None:
+        deps.base_commit_updater(snapshot.base_commit)
+    elif deps.run_store is not None:
         deps.run_store.update_run(
             request.run_id,
             status=RunStatus.RUNNING,

@@ -24,6 +24,7 @@ from orrry.domain.validation import (
 class RunStatus(StrEnum):
     """Operational lifecycle status persisted in the runs table."""
 
+    QUEUED = "QUEUED"
     RUNNING = "RUNNING"
     INTERRUPTED = "INTERRUPTED"
     COMPLETED = "COMPLETED"
@@ -142,6 +143,7 @@ class UsageSummary(StrictModel):
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     estimated_cost_usd: float = Field(default=0.0, ge=0.0)
+    cost_estimation_status: Literal["estimated", "unknown_pricing"] = "unknown_pricing"
     tool_calls: int = Field(default=0, ge=0)
     fix_attempts: int = Field(default=0, ge=0)
     hypotheses_evaluated: int = Field(default=0, ge=0)

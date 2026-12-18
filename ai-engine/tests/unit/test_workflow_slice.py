@@ -64,6 +64,11 @@ class _StubSandboxRunner(DockerSandboxRunner):
     def list_managed_networks(self, run_id: str | None = None) -> list[str]:
         return []
 
+    def list_managed_volumes(
+        self, run_id: str | None = None, *, generation: int | None = None
+    ) -> list[str]:
+        return []
+
     def cleanup_orphans(self, run_id: str | None = None) -> list[str]:
         return []
 
@@ -312,4 +317,4 @@ def test_vertical_slice_retries_when_gate_passes_and_falls_back(tmp_path: Path) 
     assert result.outcome == Outcome.RESEARCH_COMPLETED
     assert result.reproduction_status == ReproductionStatus.NOT_REPRODUCED
     assert len(result.checks) == 2
-    assert result.usage.model_calls == 2
+    assert result.usage.model_calls == 4

@@ -8,13 +8,15 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 from orrry.ai.model_factory import (
+    BudgetModelCallbackHandler,
     InvestigationOutput,
     create_or_get_chat_model,
     create_structured_agent,
     load_prompt_template,
+    wrap_model_with_retry,
 )
 from orrry.ai.skill_loader import load_approved_skills
-from orrry.ai.tools.langchain_bindings import create_investigation_tools, extract_model_usage_tokens
+from orrry.ai.tools.langchain_bindings import create_investigation_tools
 from orrry.config.repository_profile import RepositoryProfile
 from orrry.domain.run_contracts import RunRequest
 from orrry.security.budget_guard import BudgetExceededError
@@ -32,7 +34,12 @@ def run_investigation_stage(state: WorkflowState, deps: WorkflowDependencies) ->
     budget = deps.require_budget()
 
     skills, _ = load_approved_skills(deps.config.skills_dir, profile.skills)
-    chat_model = create_or_get_chat_model(deps.config.model, injected_model=deps.model)
+    chat_model = wrap_model_with_retry(
+        create_or_get_chat_model(deps.config.model, injected_model=deps.model),
+        model_config=deps.config.model,
+        budget=budget,
+        ownership_check=deps.lock_health_check,
+    )
     executor, toolkit = create_role_toolkit(
         deps=deps,
         run_id=request.run_id,
@@ -53,14 +60,19 @@ def run_investigation_stage(state: WorkflowState, deps: WorkflowDependencies) ->
     limitations = list(state["limitations"])
     investigation_dict = state["investigation"]
 
+    model_callback = BudgetModelCallbackHandler(
+        budget=budget,
+        model_config=deps.config.model,
+        ownership_check=deps.lock_health_check,
+    )
     try:
-        budget.reserve_model_call()
         response = agent.invoke(
             {"messages": [HumanMessage(content=user_prompt)]},
-            config={"recursion_limit": deps.config.budgets.max_graph_recursion},
+            config={
+                "callbacks": [model_callback],
+                "recursion_limit": deps.config.budgets.max_graph_recursion,
+            },
         )
-        in_tok, out_tok = extract_model_usage_tokens(response.get("messages", []))
-        budget.record_model_usage(input_tokens=in_tok, output_tokens=out_tok)
 
         structured = response.get("structured_response")
         if isinstance(structured, InvestigationOutput):

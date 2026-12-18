@@ -53,7 +53,7 @@ def pg_dsn() -> str:
     dsn = _get_test_dsn()
     with connect_postgres_dict_rows(dsn) as conn, conn.transaction():
         conn.execute(
-            "DROP TABLE IF EXISTS runs, schema_migrations, "
+            "DROP TABLE IF EXISTS jobs, runs, schema_migrations, "
             "checkpoints, checkpoint_blobs, checkpoint_writes, checkpoint_migrations CASCADE"
         )
     return dsn
@@ -210,7 +210,7 @@ def test_cli_migrate_status_and_abandon_end_to_end(
     err = io.StringIO()
     assert main(["--config", str(cfg_path), "migrate"], stdout=out, stderr=err) == EXIT_OK
     migrate_out = json.loads(out.getvalue())
-    assert migrate_out["applied_migrations"] == ["001_runs"]
+    assert migrate_out["applied_migrations"] == ["001_runs", "002_jobs"]
     assert migrate_out["checkpointer_ready"] is True
 
     # Seed a RUNNING run

@@ -62,6 +62,11 @@ class _FullPipelineStubRunner(DockerSandboxRunner):
     def list_managed_networks(self, run_id: str | None = None) -> list[str]:
         return []
 
+    def list_managed_volumes(
+        self, run_id: str | None = None, *, generation: int | None = None
+    ) -> list[str]:
+        return []
+
     def cleanup_orphans(self, run_id: str | None = None) -> list[str]:
         return []
 

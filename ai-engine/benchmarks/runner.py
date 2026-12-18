@@ -15,20 +15,33 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import Field
 
 from benchmarks.cases import DEFAULT_NODE_IMAGE, BenchmarkCase
-from orrry.ai import ImplementationOutput, create_structured_agent, load_prompt_template
+from orrry.ai import (
+    BudgetModelCallbackHandler,
+    ImplementationOutput,
+    classify_transient_model_error,
+    create_structured_agent,
+    load_prompt_template,
+    wrap_model_with_retry,
+)
 from orrry.ai.tools import (
     GuardedToolExecutor,
     WorkspaceToolKit,
     create_implementation_tools,
-    extract_model_usage_tokens,
 )
-from orrry.config import EngineConfig, RepositoryProfile
-from orrry.domain import Outcome, ReproductionStatus, RunRequest, RunResult, StrictModel
+from orrry.config import ConfigError, EngineConfig, RepositoryProfile
+from orrry.domain import (
+    Outcome,
+    ReproductionStatus,
+    RunRequest,
+    RunResult,
+    StrictModel,
+)
 from orrry.security import BudgetExceededError, RunBudgetEnforcer
 from orrry.storage import ArtifactStore
 from orrry.workflow import WorkflowDependencies, run_bugfix_workflow
 from orrry.workspace import (
     DockerSandboxRunner,
+    SandboxError,
     clone_and_pin_snapshot,
     compute_git_diff,
     copy_snapshot_to_writable_workspace,
@@ -36,6 +49,13 @@ from orrry.workspace import (
 )
 
 HarnessMode = Literal["three_role", "single_agent"]
+ExecutionStatus = Literal[
+    "completed",
+    "provider_outage",
+    "budget_exhausted",
+    "infra_error",
+    "not_executed",
+]
 
 
 class HiddenEvaluatorResult(StrictModel):
@@ -52,6 +72,7 @@ class CaseEvaluation(StrictModel):
 
     case_id: str
     harness_mode: HarnessMode
+    execution_status: ExecutionStatus = "completed"
     outcome: Outcome
     reproduction_status: ReproductionStatus
     hidden_passed: bool
@@ -60,7 +81,14 @@ class CaseEvaluation(StrictModel):
     useful_fallback: bool
     duration_seconds: float = Field(ge=0.0)
     estimated_cost_usd: float = Field(ge=0.0)
+    cost_estimation_status: str = "unknown_pricing"
     tool_calls: int = Field(ge=0)
+    model_calls: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    summary: str = ""
+    error_detail: str | None = None
+    limitations: list[str] = Field(default_factory=list)
 
 
 class BenchmarkSummary(StrictModel):
@@ -68,6 +96,12 @@ class BenchmarkSummary(StrictModel):
 
     harness_mode: HarnessMode
     total_cases: int
+    executed_cases: int = 0
+    completed_count: int = 0
+    not_executed_count: int = 0
+    provider_failure_count: int = 0
+    budget_exhausted_count: int = 0
+    infra_failure_count: int = 0
     reproduced_count: int
     verified_claimed_count: int
     hidden_passed_count: int
@@ -77,22 +111,30 @@ class BenchmarkSummary(StrictModel):
     total_duration_seconds: float
     total_cost_usd: float
     total_tool_calls: int
+    total_model_calls: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
 
     @property
     def reproduction_rate(self) -> float:
-        return self.reproduced_count / self.total_cases if self.total_cases else 0.0
+        denom = self.executed_cases or self.total_cases
+        return self.reproduced_count / denom if denom else 0.0
 
     @property
     def verified_fix_rate(self) -> float:
-        return self.hidden_passed_count / self.total_cases if self.total_cases else 0.0
+        # Exclude unexecuted cases so provider outages never inflate failure rates.
+        denom = self.executed_cases or self.total_cases
+        return self.hidden_passed_count / denom if denom else 0.0
 
     @property
     def false_verified_rate(self) -> float:
-        return self.false_verified_claims / self.total_cases if self.total_cases else 0.0
+        denom = self.executed_cases or self.total_cases
+        return self.false_verified_claims / denom if denom else 0.0
 
     @property
     def regression_rate(self) -> float:
-        return self.regression_count / self.total_cases if self.total_cases else 0.0
+        denom = self.executed_cases or self.total_cases
+        return self.regression_count / denom if denom else 0.0
 
 
 class BenchmarkComparison(StrictModel):
@@ -101,6 +143,7 @@ class BenchmarkComparison(StrictModel):
     three_role: BenchmarkSummary
     single_agent: BenchmarkSummary
     cases: list[CaseEvaluation]
+    aborted_reason: str | None = None
 
 
 def _git_commit_all(repo_dir: Path, message: str) -> str:
@@ -287,10 +330,15 @@ def run_single_agent_baseline(
             artifacts=artifacts,
             runner=runner,
         )
+        guarded_model = wrap_model_with_retry(
+            model,
+            model_config=config.model,
+            budget=budget,
+        )
         toolkit = WorkspaceToolKit(executor)
         agent = create_structured_agent(
             name="single_agent_baseline",
-            model=model,
+            model=guarded_model,
             tools=create_implementation_tools(toolkit),
             system_prompt=load_prompt_template("fix"),
             response_format=ImplementationOutput,
@@ -301,18 +349,24 @@ def run_single_agent_baseline(
             f"Expected: {case.issue.expected_behavior or ''}"
         )
         summary = "Single-agent run completed."
+        outcome = Outcome.RESEARCH_COMPLETED
+        model_callback = BudgetModelCallbackHandler(
+            budget=budget,
+            model_config=config.model,
+        )
         try:
-            budget.reserve_model_call()
             resp = agent.invoke(
                 {"messages": [HumanMessage(content=prompt)]},
-                config={"recursion_limit": config.budgets.max_graph_recursion},
+                config={
+                    "callbacks": [model_callback],
+                    "recursion_limit": config.budgets.max_graph_recursion,
+                },
             )
-            in_tok, out_tok = extract_model_usage_tokens(resp.get("messages", []))
-            budget.record_model_usage(input_tokens=in_tok, output_tokens=out_tok)
             struct = resp.get("structured_response")
             if isinstance(struct, ImplementationOutput):
                 summary = struct.change_summary
         except BudgetExceededError as exc:
+            outcome = Outcome.FAILED
             summary = f"Single-agent budget exhausted: {exc}"
 
         diff_text, changed = compute_git_diff(cand_dir)
@@ -334,7 +388,7 @@ def run_single_agent_baseline(
             run_id=run_id,
             issue_id=case.issue.id,
             repository_id=case.case_id,
-            outcome=Outcome.RESEARCH_COMPLETED,
+            outcome=outcome,
             summary=summary,
             base_commit=buggy_sha,
             candidate_hash=cand_hash,
@@ -347,22 +401,100 @@ def run_single_agent_baseline(
         remove_tree_force(run_dir)
 
 
+def _is_provider_error(exc: BaseException) -> bool:
+    transient, _ = classify_transient_model_error(exc)
+    if transient:
+        return True
+    mod = type(exc).__module__.lower()
+    if any(pkg in mod for pkg in ("google", "langchain_google", "httpx", "openai", "anthropic")):
+        return True
+    for attr in ("status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and 400 <= val < 600:
+            return True
+    return False
+
+
+def _classify_exception(exc: BaseException) -> ExecutionStatus:
+    if isinstance(exc, BudgetExceededError):
+        return "budget_exhausted"
+    if isinstance(exc, (SandboxError, ConfigError)):
+        return "infra_error"
+    if _is_provider_error(exc):
+        return "provider_outage"
+    return "infra_error"
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
 def _summarize(mode: HarnessMode, evals: list[CaseEvaluation]) -> BenchmarkSummary:
     subset = [e for e in evals if e.harness_mode == mode]
+    executed = [e for e in subset if e.execution_status != "not_executed"]
     return BenchmarkSummary(
         harness_mode=mode,
         total_cases=len(subset),
+        executed_cases=len(executed),
+        completed_count=sum(1 for e in subset if e.execution_status == "completed"),
+        not_executed_count=sum(1 for e in subset if e.execution_status == "not_executed"),
+        provider_failure_count=sum(1 for e in subset if e.execution_status == "provider_outage"),
+        budget_exhausted_count=sum(1 for e in subset if e.execution_status == "budget_exhausted"),
+        infra_failure_count=sum(1 for e in subset if e.execution_status == "infra_error"),
         reproduced_count=sum(
-            1 for e in subset if e.reproduction_status == ReproductionStatus.REPRODUCED
+            1 for e in executed if e.reproduction_status == ReproductionStatus.REPRODUCED
         ),
-        verified_claimed_count=sum(1 for e in subset if e.outcome == Outcome.VERIFIED_CANDIDATE),
-        hidden_passed_count=sum(1 for e in subset if e.hidden_passed),
-        false_verified_claims=sum(1 for e in subset if e.false_verified_claim),
-        regression_count=sum(1 for e in subset if e.regression_detected),
-        useful_fallback_count=sum(1 for e in subset if e.useful_fallback),
+        verified_claimed_count=sum(1 for e in executed if e.outcome == Outcome.VERIFIED_CANDIDATE),
+        hidden_passed_count=sum(1 for e in executed if e.hidden_passed),
+        false_verified_claims=sum(1 for e in executed if e.false_verified_claim),
+        regression_count=sum(1 for e in executed if e.regression_detected),
+        useful_fallback_count=sum(1 for e in executed if e.useful_fallback),
         total_duration_seconds=round(sum(e.duration_seconds for e in subset), 3),
-        total_cost_usd=round(sum(e.estimated_cost_usd for e in subset), 4),
+        total_cost_usd=round(sum(e.estimated_cost_usd for e in subset), 6),
         total_tool_calls=sum(e.tool_calls for e in subset),
+        total_model_calls=sum(e.model_calls for e in subset),
+        total_input_tokens=sum(e.input_tokens for e in subset),
+        total_output_tokens=sum(e.output_tokens for e in subset),
+    )
+
+
+def _make_comparison(
+    evaluations: list[CaseEvaluation],
+    *,
+    aborted_reason: str | None = None,
+) -> BenchmarkComparison:
+    return BenchmarkComparison(
+        three_role=_summarize("three_role", evaluations),
+        single_agent=_summarize("single_agent", evaluations),
+        cases=list(evaluations),
+        aborted_reason=aborted_reason,
+    )
+
+
+def _make_not_executed_eval(
+    case: BenchmarkCase,
+    mode: HarnessMode,
+    reason: str,
+) -> CaseEvaluation:
+    return CaseEvaluation(
+        case_id=case.case_id,
+        harness_mode=mode,
+        execution_status="not_executed",
+        outcome=Outcome.BLOCKED,
+        reproduction_status=ReproductionStatus.NOT_REPRODUCED,
+        hidden_passed=False,
+        false_verified_claim=False,
+        regression_detected=False,
+        useful_fallback=False,
+        duration_seconds=0.0,
+        estimated_cost_usd=0.0,
+        cost_estimation_status="not_executed",
+        tool_calls=0,
+        summary=f"Not executed: {reason}",
+        error_detail=reason,
     )
 
 
@@ -373,146 +505,318 @@ def run_benchmark_suite(
     config: EngineConfig,
     runner: DockerSandboxRunner,
     model_factory: Callable[[BenchmarkCase, HarnessMode], BaseChatModel],
+    incremental_json_path: Path | None = None,
+    incremental_markdown_path: Path | None = None,
+    stop_on_provider_outage: bool = True,
+    provider_outage_threshold: int = 1,
 ) -> BenchmarkComparison:
-    """Execute controlled cases on both 3-role harness and single-agent baseline."""
+    """Execute controlled cases incrementally, isolating failures and provider outages."""
     root = work_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     artifacts = ArtifactStore(root / "artifacts")
     evaluations: list[CaseEvaluation] = []
+    aborted_reason: str | None = None
+    consecutive_outages = 0
 
-    for case in cases:
-        repo_dir, buggy_sha, profile = materialize_case_repo(case, root / "repos")
-        try:
-            # 1. Three-role harness
-            t0 = time.monotonic()
-            run_id_3 = f"bench-3role-{case.case_id}"
-            req = RunRequest(
-                run_id=run_id_3,
-                repository_id=case.case_id,
-                base_commit_override=buggy_sha,
-                issue=case.issue,
-            )
-            deps = WorkflowDependencies(
-                config=config,
-                artifacts=artifacts,
-                runner=runner,
-                workspace_root=root / "workspaces",
-                model=model_factory(case, "three_role"),
-                allow_local_remote=True,
-                remote_override=f"file://{repo_dir}",
-            )
-            res_3 = run_bugfix_workflow(req, profile, deps, checkpointer=InMemorySaver())
-            dur_3 = time.monotonic() - t0
-            ev_3 = evaluate_patch_with_hidden_tests(
-                case=case,
-                repo_dir=repo_dir,
-                buggy_sha=buggy_sha,
-                profile=profile,
-                runner=runner,
-                artifacts=artifacts,
-                run_id=run_id_3,
-                patch_ref=res_3.patch_ref,
-                eval_root=root / f"eval-3-{case.case_id}",
-            )
-            evaluations.append(
-                CaseEvaluation(
-                    case_id=case.case_id,
-                    harness_mode="three_role",
-                    outcome=res_3.outcome,
-                    reproduction_status=res_3.reproduction_status,
-                    hidden_passed=ev_3.passed,
-                    false_verified_claim=(
-                        res_3.outcome == Outcome.VERIFIED_CANDIDATE and not ev_3.passed
-                    ),
-                    regression_detected=ev_3.regression_detected,
-                    useful_fallback=(
-                        case.expected_outcome == Outcome.RESEARCH_COMPLETED
-                        and res_3.outcome == Outcome.RESEARCH_COMPLETED
-                    ),
-                    duration_seconds=dur_3,
-                    estimated_cost_usd=res_3.usage.estimated_cost_usd,
-                    tool_calls=res_3.usage.tool_calls,
-                )
-            )
+    def _persist_incremental() -> None:
+        comp = _make_comparison(evaluations, aborted_reason=aborted_reason)
+        if incremental_json_path is not None:
+            _atomic_write_text(incremental_json_path, comp.model_dump_json(indent=2))
+        if incremental_markdown_path is not None:
+            _atomic_write_text(incremental_markdown_path, render_benchmark_markdown(comp))
 
-            # 2. Single-agent baseline
-            t1 = time.monotonic()
-            res_1 = run_single_agent_baseline(
-                case=case,
-                repo_dir=repo_dir,
-                buggy_sha=buggy_sha,
-                profile=profile,
-                model=model_factory(case, "single_agent"),
-                config=config,
-                runner=runner,
-                artifacts=artifacts,
-                work_root=root / "workspaces",
-            )
-            dur_1 = time.monotonic() - t1
-            ev_1 = evaluate_patch_with_hidden_tests(
-                case=case,
-                repo_dir=repo_dir,
-                buggy_sha=buggy_sha,
-                profile=profile,
-                runner=runner,
-                artifacts=artifacts,
-                run_id=res_1.run_id,
-                patch_ref=res_1.patch_ref,
-                eval_root=root / f"eval-1-{case.case_id}",
-            )
-            evaluations.append(
-                CaseEvaluation(
-                    case_id=case.case_id,
-                    harness_mode="single_agent",
-                    outcome=res_1.outcome,
-                    reproduction_status=res_1.reproduction_status,
-                    hidden_passed=ev_1.passed,
-                    false_verified_claim=(
-                        res_1.outcome == Outcome.VERIFIED_CANDIDATE and not ev_1.passed
-                    ),
-                    regression_detected=ev_1.regression_detected,
-                    useful_fallback=(
-                        case.expected_outcome == Outcome.RESEARCH_COMPLETED
-                        and res_1.outcome == Outcome.RESEARCH_COMPLETED
-                    ),
-                    duration_seconds=dur_1,
-                    estimated_cost_usd=res_1.usage.estimated_cost_usd,
-                    tool_calls=res_1.usage.tool_calls,
-                )
-            )
-        finally:
-            remove_tree_force(repo_dir)
+    def _append_unexecuted_from(start_idx: int, *, skip_three_role_current: bool) -> None:
+        reason = aborted_reason or "Interrupted before execution"
+        for idx in range(start_idx, len(cases)):
+            c = cases[idx]
+            if not (idx == start_idx and skip_three_role_current):
+                evaluations.append(_make_not_executed_eval(c, "three_role", reason))
+            evaluations.append(_make_not_executed_eval(c, "single_agent", reason))
 
-    return BenchmarkComparison(
-        three_role=_summarize("three_role", evaluations),
-        single_agent=_summarize("single_agent", evaluations),
-        cases=evaluations,
-    )
+    try:
+        for case_idx, case in enumerate(cases):
+            repo_dir, buggy_sha, profile = materialize_case_repo(case, root / "repos")
+            try:
+                # 1. Three-role harness
+                t0 = time.monotonic()
+                run_id_3 = f"bench-3role-{case.case_id}"
+                try:
+                    req = RunRequest(
+                        run_id=run_id_3,
+                        repository_id=case.case_id,
+                        base_commit_override=buggy_sha,
+                        issue=case.issue,
+                    )
+                    deps = WorkflowDependencies(
+                        config=config,
+                        artifacts=artifacts,
+                        runner=runner,
+                        workspace_root=root / "workspaces",
+                        model=model_factory(case, "three_role"),
+                        allow_local_remote=True,
+                        remote_override=f"file://{repo_dir}",
+                    )
+                    res_3 = run_bugfix_workflow(req, profile, deps, checkpointer=InMemorySaver())
+                    dur_3 = time.monotonic() - t0
+                    ev_3 = evaluate_patch_with_hidden_tests(
+                        case=case,
+                        repo_dir=repo_dir,
+                        buggy_sha=buggy_sha,
+                        profile=profile,
+                        runner=runner,
+                        artifacts=artifacts,
+                        run_id=run_id_3,
+                        patch_ref=res_3.patch_ref,
+                        eval_root=root / f"eval-3-{case.case_id}",
+                    )
+                    exec_status_3: ExecutionStatus = (
+                        "budget_exhausted"
+                        if (
+                            res_3.outcome in (Outcome.BLOCKED, Outcome.FAILED)
+                            and "budget" in res_3.summary.lower()
+                        )
+                        else "completed"
+                    )
+                    consecutive_outages = 0
+                    evaluations.append(
+                        CaseEvaluation(
+                            case_id=case.case_id,
+                            harness_mode="three_role",
+                            execution_status=exec_status_3,
+                            outcome=res_3.outcome,
+                            reproduction_status=res_3.reproduction_status,
+                            hidden_passed=ev_3.passed,
+                            false_verified_claim=(
+                                res_3.outcome == Outcome.VERIFIED_CANDIDATE and not ev_3.passed
+                            ),
+                            regression_detected=ev_3.regression_detected,
+                            useful_fallback=(
+                                case.expected_outcome == Outcome.RESEARCH_COMPLETED
+                                and res_3.outcome == Outcome.RESEARCH_COMPLETED
+                            ),
+                            duration_seconds=dur_3,
+                            estimated_cost_usd=res_3.usage.estimated_cost_usd,
+                            cost_estimation_status=res_3.usage.cost_estimation_status,
+                            tool_calls=res_3.usage.tool_calls,
+                            model_calls=res_3.usage.model_calls,
+                            input_tokens=res_3.usage.input_tokens,
+                            output_tokens=res_3.usage.output_tokens,
+                            summary=res_3.summary,
+                            limitations=list(res_3.limitations),
+                        )
+                    )
+                except Exception as exc:
+                    dur_3 = time.monotonic() - t0
+                    err_status = _classify_exception(exc)
+                    evaluations.append(
+                        CaseEvaluation(
+                            case_id=case.case_id,
+                            harness_mode="three_role",
+                            execution_status=err_status,
+                            outcome=(
+                                Outcome.FAILED
+                                if err_status == "budget_exhausted"
+                                else Outcome.BLOCKED
+                            ),
+                            reproduction_status=ReproductionStatus.NOT_REPRODUCED,
+                            hidden_passed=False,
+                            false_verified_claim=False,
+                            regression_detected=False,
+                            useful_fallback=False,
+                            duration_seconds=dur_3,
+                            estimated_cost_usd=0.0,
+                            cost_estimation_status="interrupted_partial_usage_unknown",
+                            tool_calls=0,
+                            summary=f"{err_status}: {exc}",
+                            error_detail=str(exc),
+                        )
+                    )
+                    if err_status == "provider_outage":
+                        consecutive_outages += 1
+                    else:
+                        consecutive_outages = 0
+                _persist_incremental()
+
+                if stop_on_provider_outage and consecutive_outages >= provider_outage_threshold:
+                    aborted_reason = (
+                        f"Stopped cleanly after persistent provider outage during {case.case_id} "
+                        "(three_role)."
+                    )
+                    _append_unexecuted_from(case_idx, skip_three_role_current=True)
+                    _persist_incremental()
+                    break
+
+                # 2. Single-agent baseline
+                t1 = time.monotonic()
+                try:
+                    res_1 = run_single_agent_baseline(
+                        case=case,
+                        repo_dir=repo_dir,
+                        buggy_sha=buggy_sha,
+                        profile=profile,
+                        model=model_factory(case, "single_agent"),
+                        config=config,
+                        runner=runner,
+                        artifacts=artifacts,
+                        work_root=root / "workspaces",
+                    )
+                    dur_1 = time.monotonic() - t1
+                    ev_1 = evaluate_patch_with_hidden_tests(
+                        case=case,
+                        repo_dir=repo_dir,
+                        buggy_sha=buggy_sha,
+                        profile=profile,
+                        runner=runner,
+                        artifacts=artifacts,
+                        run_id=res_1.run_id,
+                        patch_ref=res_1.patch_ref,
+                        eval_root=root / f"eval-1-{case.case_id}",
+                    )
+                    exec_status_1: ExecutionStatus = (
+                        "budget_exhausted"
+                        if (
+                            res_1.outcome in (Outcome.BLOCKED, Outcome.FAILED)
+                            and "budget" in res_1.summary.lower()
+                        )
+                        else "completed"
+                    )
+                    consecutive_outages = 0
+                    evaluations.append(
+                        CaseEvaluation(
+                            case_id=case.case_id,
+                            harness_mode="single_agent",
+                            execution_status=exec_status_1,
+                            outcome=res_1.outcome,
+                            reproduction_status=res_1.reproduction_status,
+                            hidden_passed=ev_1.passed,
+                            false_verified_claim=(
+                                res_1.outcome == Outcome.VERIFIED_CANDIDATE and not ev_1.passed
+                            ),
+                            regression_detected=ev_1.regression_detected,
+                            useful_fallback=(
+                                case.expected_outcome == Outcome.RESEARCH_COMPLETED
+                                and res_1.outcome == Outcome.RESEARCH_COMPLETED
+                            ),
+                            duration_seconds=dur_1,
+                            estimated_cost_usd=res_1.usage.estimated_cost_usd,
+                            cost_estimation_status=res_1.usage.cost_estimation_status,
+                            tool_calls=res_1.usage.tool_calls,
+                            model_calls=res_1.usage.model_calls,
+                            input_tokens=res_1.usage.input_tokens,
+                            output_tokens=res_1.usage.output_tokens,
+                            summary=res_1.summary,
+                            limitations=list(res_1.limitations),
+                        )
+                    )
+                except Exception as exc:
+                    dur_1 = time.monotonic() - t1
+                    err_status_1 = _classify_exception(exc)
+                    evaluations.append(
+                        CaseEvaluation(
+                            case_id=case.case_id,
+                            harness_mode="single_agent",
+                            execution_status=err_status_1,
+                            outcome=(
+                                Outcome.FAILED
+                                if err_status_1 == "budget_exhausted"
+                                else Outcome.BLOCKED
+                            ),
+                            reproduction_status=ReproductionStatus.NOT_REPRODUCED,
+                            hidden_passed=False,
+                            false_verified_claim=False,
+                            regression_detected=False,
+                            useful_fallback=False,
+                            duration_seconds=dur_1,
+                            estimated_cost_usd=0.0,
+                            cost_estimation_status="interrupted_partial_usage_unknown",
+                            tool_calls=0,
+                            summary=f"{err_status_1}: {exc}",
+                            error_detail=str(exc),
+                        )
+                    )
+                    if err_status_1 == "provider_outage":
+                        consecutive_outages += 1
+                    else:
+                        consecutive_outages = 0
+                _persist_incremental()
+
+                if stop_on_provider_outage and consecutive_outages >= provider_outage_threshold:
+                    aborted_reason = (
+                        f"Stopped cleanly after persistent provider outage during {case.case_id} "
+                        "(single_agent)."
+                    )
+                    _append_unexecuted_from(case_idx + 1, skip_three_role_current=False)
+                    _persist_incremental()
+                    break
+            finally:
+                remove_tree_force(repo_dir)
+    except KeyboardInterrupt:
+        aborted_reason = "Benchmark interrupted via KeyboardInterrupt; partial results preserved."
+        _persist_incremental()
+        raise
+
+    return _make_comparison(evaluations, aborted_reason=aborted_reason)
 
 
 def render_benchmark_markdown(comparison: BenchmarkComparison) -> str:
-    """Format side-by-side benchmark results with explicit denominators."""
+    """Format side-by-side benchmark results with explicit executed-case denominators."""
     t = comparison.three_role
     s = comparison.single_agent
-    t_fix = f"{t.hidden_passed_count}/{t.total_cases} ({t.verified_fix_rate:.0%})"
-    s_fix = f"{s.hidden_passed_count}/{s.total_cases} ({s.verified_fix_rate:.0%})"
-    t_rep = f"{t.reproduced_count}/{t.total_cases} ({t.reproduction_rate:.0%})"
-    s_rep = f"{s.reproduced_count}/{s.total_cases} ({s.reproduction_rate:.0%})"
+    t_denom = t.executed_cases or t.total_cases
+    s_denom = s.executed_cases or s.total_cases
+    t_fix = f"{t.hidden_passed_count}/{t_denom} ({t.verified_fix_rate:.0%})"
+    s_fix = f"{s.hidden_passed_count}/{s_denom} ({s.verified_fix_rate:.0%})"
+    t_rep = f"{t.reproduced_count}/{t_denom} ({t.reproduction_rate:.0%})"
+    s_rep = f"{s.reproduced_count}/{s_denom} ({s.reproduction_rate:.0%})"
     lines = [
-        "# Orrry Phase 1 Benchmark Report",
-        "",
-        "| Metric | Three-Role Harness | Single-Agent Baseline |",
-        "|---|---|---|",
-        f"| Hidden-test verified fixes | {t_fix} | {s_fix} |",
-        f"| Reproduction rate | {t_rep} | {s_rep} |",
-        f"| False verified claims | {t.false_verified_claims}/{t.total_cases} | "
-        f"{s.false_verified_claims}/{s.total_cases} |",
-        f"| Regressions introduced | {t.regression_count}/{t.total_cases} | "
-        f"{s.regression_count}/{s.total_cases} |",
-        f"| Useful fallbacks | {t.useful_fallback_count}/{t.total_cases} | "
-        f"{s.useful_fallback_count}/{s.total_cases} |",
-        f"| Total tool calls | {t.total_tool_calls} | {s.total_tool_calls} |",
-        f"| Total duration (s) | {t.total_duration_seconds:.2f} | {s.total_duration_seconds:.2f} |",
+        "# Orrry Synthetic Benchmark Report",
         "",
     ]
+    if comparison.aborted_reason:
+        lines.extend([f"**Suite status:** Aborted early — {comparison.aborted_reason}", ""])
+    lines.extend(
+        [
+            "| Metric | Three-Role Harness | Single-Agent Baseline |",
+            "|---|---|---|",
+            (
+                f"| Executed cases | {t.executed_cases}/{t.total_cases} | "
+                f"{s.executed_cases}/{s.total_cases} |"
+            ),
+            f"| Hidden-test verified fixes | {t_fix} | {s_fix} |",
+            f"| Reproduction rate | {t_rep} | {s_rep} |",
+            (
+                f"| False verified claims | {t.false_verified_claims}/{t_denom} | "
+                f"{s.false_verified_claims}/{s_denom} |"
+            ),
+            (
+                f"| Regressions introduced | {t.regression_count}/{t_denom} | "
+                f"{s.regression_count}/{s_denom} |"
+            ),
+            (
+                f"| Useful fallbacks | {t.useful_fallback_count}/{t_denom} | "
+                f"{s.useful_fallback_count}/{s_denom} |"
+            ),
+            (
+                f"| Provider outage failures | {t.provider_failure_count} | "
+                f"{s.provider_failure_count} |"
+            ),
+            (
+                f"| Budget exhausted runs | {t.budget_exhausted_count} | "
+                f"{s.budget_exhausted_count} |"
+            ),
+            (f"| Infrastructure failures | {t.infra_failure_count} | {s.infra_failure_count} |"),
+            (
+                f"| Not executed (skipped after abort) | {t.not_executed_count} | "
+                f"{s.not_executed_count} |"
+            ),
+            f"| Estimated cost (USD) | ${t.total_cost_usd:.6f} | ${s.total_cost_usd:.6f} |",
+            f"| Total model calls | {t.total_model_calls} | {s.total_model_calls} |",
+            f"| Total tool calls | {t.total_tool_calls} | {s.total_tool_calls} |",
+            (
+                f"| Total duration (s) | {t.total_duration_seconds:.2f} | "
+                f"{s.total_duration_seconds:.2f} |"
+            ),
+            "",
+        ]
+    )
     return "\n".join(lines)

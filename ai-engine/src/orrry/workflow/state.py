@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -13,7 +14,7 @@ from orrry.ai.tools.policy_gateway import GuardedToolExecutor, ToolRole
 from orrry.ai.tools.repo_handlers import WorkspaceToolKit
 from orrry.config.engine import EngineConfig
 from orrry.config.repository_profile import RepositoryProfile
-from orrry.domain.run_contracts import ReproductionStatus, RunRequest
+from orrry.domain.run_contracts import ReproductionStatus, RunRequest, RunResult
 from orrry.security.budget_guard import BudgetExceededError, RunBudgetEnforcer
 from orrry.storage.artifact_store import ArtifactStore
 from orrry.storage.postgres_run_repository import PostgresRunRepository
@@ -72,6 +73,27 @@ class WorkflowDependencies:
     max_investigation_attempts: int = 2
     stop_after_reproduction: bool = False
     lock_health_check: Any = None
+    execution_generation: int | None = None
+    worker_id: str | None = None
+    base_commit_updater: Callable[[str], None] | None = None
+    terminal_committer: Callable[[RunResult, str], None] | None = None
+
+    def run_workspace_dir(self, run_id: str) -> Path:
+        """Return workspace directory scoped to run_id (and execution_generation when scheduled)."""
+        base = self.workspace_root.resolve() / run_id
+        if self.execution_generation is not None:
+            return base / f"attempt-{self.execution_generation}"
+        return base
+
+    def artifact_prefix(self) -> str:
+        """Return attempt-scoped artifact relative prefix when running under scheduler."""
+        if self.execution_generation is not None:
+            return f"attempts/{self.execution_generation}/"
+        return ""
+
+    def artifact_relpath(self, relative_path: str) -> str:
+        """Prefix relative_path cleanly for scheduled generation isolation."""
+        return f"{self.artifact_prefix()}{relative_path}"
 
     def collect_secrets(self) -> list[str]:
         """Collect configured secret values plus optional runtime git token."""
@@ -131,6 +153,8 @@ def create_role_toolkit(
         secrets_to_redact=deps.collect_secrets(),
         logger=deps.require_logger(),
         lock_health_check=deps.lock_health_check,
+        generation=deps.execution_generation,
+        artifact_prefix=deps.artifact_prefix(),
     )
     return executor, WorkspaceToolKit(executor)
 

@@ -71,14 +71,25 @@ uv run orrry prune-artifacts --older-than-days 30
 ## 5. Emergency Kill Switch & Incident Response
 
 1. **Stop active run:** Send `SIGINT` or `SIGTERM` to the `orrry` process. `RunService` converts `SIGTERM` to `KeyboardInterrupt`, marks the run `INTERRUPTED`, and removes managed containers for that run.
-2. **Force-clean orphaned containers/networks on runner:**
+2. **Force-clean orphaned containers/networks/volumes on runner:**
    ```bash
    docker ps -a --filter label=orrry.managed=true
    docker rm -f $(docker ps -aq --filter label=orrry.managed=true)
    docker network rm $(docker network ls -q --filter label=orrry.managed=true)
+   docker volume rm -f $(docker volume ls -q --filter label=orrry.managed=true)
    ```
+   Compose attempt stacks also carry `orrry.compose_project` and `com.docker.compose.project` labels, and `ComposeSandboxRunner` writes pre-creation ownership records under `var/artifacts/<run_id>/attempts/<gen>/compose_projects/`.
 3. **Revoke credentials:** Rotate or revoke the scoped Git read-only token and LLM API key environment secret immediately if secret exposure is suspected.
 4. **Human review:** Every exported `VERIFIED_CANDIDATE` patch in `var/artifacts/<run_id>/patches/` requires human review before manual commit/MR creation.
+
+---
+
+## 7. Compose Sandbox Operations & Capacity Notes (Milestone 4)
+
+- **Profile contract:** Set `sandbox_mode: compose` and configure `compose:` in `profiles/<repository_id>.yaml` (`compose_file`, `application_service`, `env_template`, `env_overrides`, `readiness_checks`, `setup_commands`, `migration_commands`, `seed_commands`, `start_service_commands`, `read_only_paths`).
+- **Offline setup requirement:** Unprivileged Docker Compose cannot filter per-host setup egress (`allowed_setup_hosts`). Use prebuilt `@sha256:` pinned images and vendored/cached dependencies with `network.allow_egress_in_setup: false`; `ComposeSandboxRunner` fails closed when `allow_egress_in_setup: true`.
+- **Database readiness checks:** For PostgreSQL containers, configure readiness probes with TCP host checks (`["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "<db>"]`) rather than Unix-socket defaults so readiness does not succeed prematurely during initial `initdb`.
+- **Capacity & cleanup failures:** Measured live Docker overhead on the pilot Linux host (14 GiB RAM host, 3.528 GiB Docker Desktop VM) for two concurrent lightweight Node.js + PostgreSQL 17.4 stacks was ~67 MiB total container memory (~10.3 MiB per app container, ~23.0 MiB per PostgreSQL container). If teardown of containers, networks, or volumes fails, recovery leaves the job `BLOCKED` and retains its worker capacity slot until operators resolve Docker orphans and unblock/clean manually.
 
 ---
 

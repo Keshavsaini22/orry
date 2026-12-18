@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from orrry.domain.validation import StrictModel
 
@@ -28,7 +28,48 @@ class ModelConfig(StrictModel):
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=128, le=128000)
     timeout_seconds: int = Field(default=120, ge=5, le=900)
+    max_retries: int = Field(default=0, ge=0, le=3)
     api_key_env_var: str | None = Field(default=None, min_length=1, max_length=64)
+    input_cost_per_1m_tokens: float | None = Field(default=None, ge=0.0, le=1000.0)
+    output_cost_per_1m_tokens: float | None = Field(default=None, ge=0.0, le=1000.0)
+    conservative_call_cost_usd: float | None = Field(default=None, gt=0.0, le=100.0)
+
+    def has_pricing(self) -> bool:
+        """Return True only when explicit per-token input/output pricing is configured."""
+        return (
+            self.input_cost_per_1m_tokens is not None and self.output_cost_per_1m_tokens is not None
+        )
+
+    def compute_cost_usd(self, input_tokens: int, output_tokens: int) -> float | None:
+        """Compute estimated USD cost from token counts, or None when pricing is unconfigured."""
+        if not self.has_pricing():
+            return None
+        in_rate = self.input_cost_per_1m_tokens or 0.0
+        out_rate = self.output_cost_per_1m_tokens or 0.0
+        return round(
+            (max(0, input_tokens) / 1_000_000.0) * in_rate
+            + (max(0, output_tokens) / 1_000_000.0) * out_rate,
+            8,
+        )
+
+    def conservative_request_reservation_usd(
+        self,
+        *,
+        estimated_input_tokens: int | None = None,
+    ) -> float | None:
+        """Return dynamic conservative pre-call USD reservation, or None when unpriced."""
+        if not self.has_pricing():
+            return self.conservative_call_cost_usd
+        in_rate = self.input_cost_per_1m_tokens or 0.0
+        out_rate = self.output_cost_per_1m_tokens or 0.0
+        input_floor = max(4096, estimated_input_tokens or 32768)
+        dynamic = round(
+            (input_floor / 1_000_000.0) * in_rate + (self.max_tokens / 1_000_000.0) * out_rate,
+            6,
+        )
+        if self.conservative_call_cost_usd is not None:
+            return max(self.conservative_call_cost_usd, dynamic)
+        return dynamic
 
     @field_validator("api_key_env_var")
     @classmethod
@@ -50,6 +91,35 @@ class BudgetConfig(StrictModel):
     max_estimated_cost_usd: float = Field(default=5.0, gt=0.0, le=500.0)
     max_output_bytes: int = Field(default=65536, ge=1024, le=1048576)
     max_graph_recursion: int = Field(default=50, ge=5, le=500)
+    require_known_pricing: bool = False
+
+
+class SchedulerConfig(StrictModel):
+    """Durable scheduling, lease, heartbeat, and recovery timing configuration."""
+
+    concurrency: int = Field(default=2, ge=1, le=32)
+    poll_interval_seconds: float = Field(default=2.0, gt=0.0, le=60.0)
+    lease_seconds: int = Field(default=60, ge=10, le=3600)
+    heartbeat_interval_seconds: int = Field(default=15, ge=1, le=900)
+    max_attempts: int = Field(default=3, ge=1, le=20)
+    retry_initial_seconds: int = Field(default=10, ge=1, le=600)
+    retry_cap_seconds: int = Field(default=120, ge=1, le=3600)
+    termination_grace_seconds: int = Field(default=15, ge=1, le=300)
+    drain_timeout_seconds: int = Field(default=30, ge=1, le=600)
+    recovery_timeout_seconds: int = Field(default=30, ge=5, le=300)
+    require_verified_containment_for_recovery: bool = True
+
+    @model_validator(mode="after")
+    def _validate_timing_margins(self) -> SchedulerConfig:
+        if self.heartbeat_interval_seconds * 2 > self.lease_seconds:
+            raise ValueError("lease_seconds must be at least 2x heartbeat_interval_seconds")
+        if self.termination_grace_seconds >= self.lease_seconds:
+            raise ValueError("termination_grace_seconds must be less than lease_seconds")
+        if self.retry_cap_seconds < self.retry_initial_seconds:
+            raise ValueError("retry_cap_seconds must be >= retry_initial_seconds")
+        if self.poll_interval_seconds >= self.lease_seconds:
+            raise ValueError("poll_interval_seconds must be less than lease_seconds")
+        return self
 
 
 class EngineConfig(StrictModel):
@@ -64,6 +134,7 @@ class EngineConfig(StrictModel):
     migrations_dir: Path = Path("migrations")
     model: ModelConfig = Field(default_factory=ModelConfig)
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
+    scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_format: Literal["json", "text"] = "json"
 
@@ -161,6 +232,12 @@ def load_engine_config(
         model_data["model_name"] = env["ORRRY_MODEL_NAME"]
     if env.get("ORRRY_MODEL_API_KEY_ENV_VAR"):
         model_data["api_key_env_var"] = env["ORRRY_MODEL_API_KEY_ENV_VAR"]
+    if env.get("ORRRY_MODEL_INPUT_COST_PER_1M_TOKENS"):
+        model_data["input_cost_per_1m_tokens"] = env["ORRRY_MODEL_INPUT_COST_PER_1M_TOKENS"]
+    if env.get("ORRRY_MODEL_OUTPUT_COST_PER_1M_TOKENS"):
+        model_data["output_cost_per_1m_tokens"] = env["ORRRY_MODEL_OUTPUT_COST_PER_1M_TOKENS"]
+    if env.get("ORRRY_MODEL_CONSERVATIVE_CALL_COST_USD"):
+        model_data["conservative_call_cost_usd"] = env["ORRRY_MODEL_CONSERVATIVE_CALL_COST_USD"]
     if model_data:
         data["model"] = model_data
 

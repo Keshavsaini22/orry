@@ -40,10 +40,19 @@ This document captures the baseline threat model and required security invariant
 * **Threat:** Agent code marks an unverified or failing patch as `VERIFIED_CANDIDATE`, or claims red-green success after weakening tests.
 * **Mitigation:** `RunResult` model validation enforces structural invariants (`VERIFIED_CANDIDATE` requires `REPRODUCED`, non-empty passing required checks, and an `APPROVED` review matching `candidate_hash`). In Milestone 4–5, frozen reproduction hashes and independent verifier execution outside agent control enforce these preconditions dynamically.
 
+### T6: Multi-Service Compose Privilege Escalation, Host Escape, or Egress Bypass (Phase 2 Milestone 4)
+* **Threat:** A Compose definition publishes host ports, sets `privileged: true`, adds Linux capabilities, uses `network_mode: host`, mounts `/var/run/docker.sock` or arbitrary host directories, pulls mutable image tags, includes external Compose files, or reads host secrets through `.env` interpolation.
+* **Mitigation:** `ComposeSandboxRunner` enforces two-stage fail-closed validation (static source YAML check + resolved `docker compose config --format json` verification) before `build` or `up`, pairs the trusted unmodified source Compose file with an Orrry-generated override attaching `orrry.managed=true` labels, `internal: true` networks, resource limits, `no-new-privileges:true`, `cap_drop: ALL`, and `read_only: true` bind mounts during read-only verification, generates a private `0600` `.env` without host env leakage, and protects `compose_file`, `env_template`, and `read_only_paths` in candidate diff/tool guards.
+* **Known Limitation:** Unprivileged Docker Compose cannot filter egress per allowed setup host domain/IP. `NetworkPolicy.allow_egress_in_setup=true` without `allowed_setup_hosts` is rejected at config validation, and `ComposeSandboxRunner.check_setup_network_policy()` rejects live setup egress, requiring prebuilt `@sha256:` pinned images or cached dependencies.
+
+### T7: Cross-Attempt Resource Leaks & Unbounded Retry Spend (Phase 2 Milestones 2–4)
+* **Threat:** Worker crash during Compose `build`/`up` or transient LLM `429`/`503` loops leaves dangling containers/volumes, stale processes, or unbilled spend.
+* **Mitigation:** `ComposeSandboxRunner` persists `ComposeOwnershipRecord` JSON under artifacts before creating Compose resources, enabling cleanup by attempt/generation labels even after workspace deletion, and leaves jobs `BLOCKED` holding slot capacity if orphan verification fails. `BudgetRetryingChatModel` caps transient `429`/`503` retries at 2 retries (3 total attempts) with interruptible ownership/deadline checks and preserves conservative pre-call reservations on failed attempts without refunding uncertain usage.
+
 ---
 
 ## 3. Open Security Sign-Off Gates Before Live Pilot Usage
 
 1. Company security & repository-owner approval for sending repository code to the chosen LLM provider (data retention, training, region).
-2. Provisioning of the dedicated company-approved execution VM/runner separate from developer laptops and production networks.
+2. Provisioning of the dedicated company-approved execution VM/runner with verified systemd cgroup delegation (`process_control.py` systemd scope mode) separate from developer laptops and production networks.
 3. Operator key/secret management and artifact/backup encryption & retention policy.

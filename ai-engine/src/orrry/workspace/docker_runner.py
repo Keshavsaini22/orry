@@ -9,7 +9,7 @@ import time
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -81,6 +81,12 @@ def _validate_uid_gid(uid_gid: str) -> str:
     return uid_gid
 
 
+def _validate_generation(generation: int | None) -> int | None:
+    if generation is not None and generation < 1:
+        raise SandboxSecurityError(f"Invalid execution generation: {generation!r}")
+    return generation
+
+
 class DockerSandboxRunner:
     """Hardened per-run Docker execution manager (no Docker socket inside containers)."""
 
@@ -89,12 +95,39 @@ class DockerSandboxRunner:
         *,
         docker_bin: str = "docker",
         container_uid_gid: str | None = None,
+        artifacts_root: Path | None = None,
+        compose_trusted_roots: Iterable[Path] = (),
     ) -> None:
         self._docker_bin = docker_bin
         raw_uid_gid = (
             _default_non_root_uid_gid() if container_uid_gid is None else container_uid_gid
         )
         self._uid_gid = _validate_uid_gid(raw_uid_gid)
+        self._artifacts_root = artifacts_root.resolve() if artifacts_root is not None else None
+        self._compose_trusted_roots: list[Path] = [Path(p).resolve() for p in compose_trusted_roots]
+
+    def bind_compose_context(
+        self,
+        *,
+        artifacts_root: Path | None = None,
+        trusted_roots: Iterable[Path] = (),
+    ) -> None:
+        """Bind artifacts_root and trusted Compose roots for Compose lifecycle and recovery."""
+        if self._artifacts_root is None and artifacts_root is not None:
+            self._artifacts_root = artifacts_root.resolve()
+        for root in trusted_roots:
+            resolved = Path(root).resolve()
+            if resolved not in self._compose_trusted_roots:
+                self._compose_trusted_roots.append(resolved)
+
+    def _compose_runner(self) -> Any:
+        from orrry.workspace.compose_runner import ComposeSandboxRunner
+
+        return ComposeSandboxRunner(
+            docker_bin=self._docker_bin,
+            container_uid_gid=self._uid_gid,
+            artifacts_root=self._artifacts_root,
+        )
 
     @property
     def container_uid_gid(self) -> str:
@@ -126,77 +159,144 @@ class DockerSandboxRunner:
             raise SandboxError(f"Docker runner unavailable: {proc.stderr.strip()}")
         return proc.stdout.strip()
 
-    def list_managed_containers(self, run_id: str | None = None) -> list[str]:
-        """List all Orrry-managed containers (optionally filtered by run_id)."""
+    def list_managed_containers(
+        self,
+        run_id: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> list[str]:
+        """List all Orrry-managed containers (optionally filtered by run_id/generation)."""
+        safe_gen = _validate_generation(generation)
         args = ["ps", "-a", "--filter", "label=orrry.managed=true"]
         if run_id is not None:
             safe_run = validate_safe_identifier(run_id, "run_id")
             args.extend(["--filter", f"label=orrry.run_id={safe_run}"])
+        if safe_gen is not None:
+            args.extend(["--filter", f"label=orrry.generation={safe_gen}"])
         args.extend(["--format", "{{.Names}}"])
         proc = self._run_docker_cli(args)
         if proc.returncode != 0:
             raise SandboxError(f"Failed to list managed containers: {proc.stderr.strip()}")
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
-    def list_managed_networks(self, run_id: str | None = None) -> list[str]:
-        """List all Orrry-managed Docker networks (optionally filtered by run_id)."""
+    def list_managed_networks(
+        self,
+        run_id: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> list[str]:
+        """List all Orrry-managed Docker networks (optionally filtered by run_id/generation)."""
+        safe_gen = _validate_generation(generation)
         args = ["network", "ls", "--filter", "label=orrry.managed=true"]
         if run_id is not None:
             safe_run = validate_safe_identifier(run_id, "run_id")
             args.extend(["--filter", f"label=orrry.run_id={safe_run}"])
+        if safe_gen is not None:
+            args.extend(["--filter", f"label=orrry.generation={safe_gen}"])
         args.extend(["--format", "{{.Name}}"])
         proc = self._run_docker_cli(args)
         if proc.returncode != 0:
             raise SandboxError(f"Failed to list managed networks: {proc.stderr.strip()}")
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
-    def verify_no_orphans(self, run_id: str | None = None) -> None:
-        """Fail closed if Docker is unreachable or managed orphan containers remain."""
+    def list_managed_volumes(
+        self,
+        run_id: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> list[str]:
+        """List all Orrry-managed Docker volumes (optionally filtered by run_id/generation)."""
+        safe_gen = _validate_generation(generation)
+        args = ["volume", "ls", "--filter", "label=orrry.managed=true"]
+        if run_id is not None:
+            safe_run = validate_safe_identifier(run_id, "run_id")
+            args.extend(["--filter", f"label=orrry.run_id={safe_run}"])
+        if safe_gen is not None:
+            args.extend(["--filter", f"label=orrry.generation={safe_gen}"])
+        args.extend(["--format", "{{.Name}}"])
+        proc = self._run_docker_cli(args)
+        if proc.returncode != 0:
+            raise SandboxError(f"Failed to list managed volumes: {proc.stderr.strip()}")
+        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    def verify_no_orphans(
+        self,
+        run_id: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> None:
+        """Fail closed if Docker is unreachable or managed orphan resources remain."""
         self.check_available()
-        containers = self.list_managed_containers(run_id=run_id)
-        networks = self.list_managed_networks(run_id=run_id)
-        if containers or networks:
+        query_kwargs: dict[str, Any] = {"run_id": run_id}
+        if generation is not None:
+            query_kwargs["generation"] = generation
+        containers = self.list_managed_containers(**query_kwargs)
+        networks = self.list_managed_networks(**query_kwargs)
+        volumes = self.list_managed_volumes(**query_kwargs)
+        if containers or networks or volumes:
             raise SandboxSecurityError(
                 "Orphaned sandbox resources detected; cleanup required before running "
-                f"(containers={containers}, networks={networks})"
+                f"(containers={containers}, networks={networks}, volumes={volumes})"
             )
+        self._compose_runner().verify_no_compose_orphans(
+            run_id, generation=generation, check_managed_volumes=False
+        )
 
-    def cleanup_orphans(self, run_id: str | None = None) -> list[str]:
-        """Force-remove managed containers and networks."""
+    def cleanup_orphans(
+        self,
+        run_id: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> list[str]:
+        """Force-remove managed containers, networks, and Compose project resources."""
         removed: list[str] = []
-        containers = self.list_managed_containers(run_id=run_id)
+        query_kwargs: dict[str, Any] = {"run_id": run_id}
+        if generation is not None:
+            query_kwargs["generation"] = generation
+        containers = self.list_managed_containers(**query_kwargs)
         if containers:
             proc = self._run_docker_cli(["rm", "-f", *containers], timeout_seconds=60)
             if proc.returncode != 0:
                 raise SandboxError(f"Failed to remove containers {containers}: {proc.stderr}")
             removed.extend(containers)
 
-        networks = self.list_managed_networks(run_id=run_id)
+        networks = self.list_managed_networks(**query_kwargs)
         if networks:
             proc = self._run_docker_cli(["network", "rm", *networks], timeout_seconds=30)
             if proc.returncode != 0:
                 raise SandboxError(f"Failed to remove networks {networks}: {proc.stderr}")
             removed.extend(networks)
+        removed.extend(
+            self._compose_runner().cleanup_compose_projects(run_id, generation=generation)
+        )
         return removed
 
-    def create_internal_network(self, run_id: str) -> str:
+    def create_internal_network(
+        self,
+        run_id: str,
+        *,
+        generation: int | None = None,
+    ) -> str:
         """Create a per-run Docker --internal network with no external internet egress."""
         safe_run = validate_safe_identifier(run_id, "run_id")
-        net_name = f"orrry-net-{safe_run}-{uuid.uuid4().hex[:8]}"
-        proc = self._run_docker_cli(
-            [
-                "network",
-                "create",
-                "--driver",
-                "bridge",
-                "--internal",
-                "--label",
-                "orrry.managed=true",
-                "--label",
-                f"orrry.run_id={safe_run}",
-                net_name,
-            ]
-        )
+        safe_gen = _validate_generation(generation)
+        gen_part = f"g{safe_gen}-" if safe_gen is not None else ""
+        net_name = f"orrry-net-{safe_run}-{gen_part}{uuid.uuid4().hex[:8]}"
+        cmd = [
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--internal",
+            "--label",
+            "orrry.managed=true",
+            "--label",
+            f"orrry.run_id={safe_run}",
+        ]
+        if safe_gen is not None:
+            cmd.extend(["--label", f"orrry.generation={safe_gen}"])
+        cmd.append(net_name)
+        proc = self._run_docker_cli(cmd)
         if proc.returncode != 0:
             raise SandboxError(f"Failed to create internal network {net_name}: {proc.stderr}")
         return net_name
@@ -215,9 +315,11 @@ class DockerSandboxRunner:
         allow_network: bool = False,
         network_name: str | None = None,
         extra_env: Mapping[str, str] | None = None,
+        generation: int | None = None,
     ) -> list[str]:
         """Construct a hardened `docker run` argv list without shell interpolation."""
         safe_run = validate_safe_identifier(run_id, "run_id")
+        safe_gen = _validate_generation(generation)
         if not PINNED_IMAGE_DIGEST_RE.match(image):
             raise SandboxSecurityError(f"Container image must use pinned @sha256 digest: {image!r}")
         if not command_argv or any(not arg or "\x00" in arg for arg in command_argv):
@@ -250,6 +352,7 @@ class DockerSandboxRunner:
             f"orrry.run_id={safe_run}",
             "--label",
             f"orrry.role={role}",
+            *(["--label", f"orrry.generation={safe_gen}"] if safe_gen is not None else []),
             "--user",
             self._uid_gid,
             "--cap-drop=ALL",
@@ -290,6 +393,76 @@ class DockerSandboxRunner:
         argv.extend(command_argv)
         return argv
 
+    def _execute_via_compose(
+        self,
+        *,
+        run_id: str,
+        role: str,
+        workspace_dir: Path,
+        command_argv: list[str],
+        profile: RepositoryProfile,
+        read_only_workspace: bool,
+        timeout_seconds: int | None,
+        extra_env: Mapping[str, str] | None,
+        secrets_to_redact: Iterable[str],
+        max_output_bytes: int,
+        generation: int | None,
+    ) -> CommandOutput:
+        import shutil
+
+        compose = self._compose_runner()
+        ws_resolved = workspace_dir.resolve()
+        trusted_roots: list[Path] = list(self._compose_trusted_roots)
+        sibling_baseline = ws_resolved.parent / "baseline"
+        if sibling_baseline.is_dir() and sibling_baseline not in trusted_roots:
+            trusted_roots.append(sibling_baseline)
+        if ws_resolved not in trusted_roots:
+            trusted_roots.append(ws_resolved)
+
+        safe_gen = _validate_generation(generation) or 1
+        rt_dir = (
+            self._artifacts_root
+            / run_id
+            / "attempts"
+            / str(safe_gen)
+            / "compose_rt"
+            / f"{role}_{uuid.uuid4().hex[:6]}"
+            if self._artifacts_root is not None
+            else ws_resolved.parent / f".orrry_compose_{role}_{uuid.uuid4().hex[:6]}"
+        )
+        stack = compose.prepare_stack(
+            run_id=run_id,
+            generation=safe_gen,
+            role=role,
+            workspace_dir=ws_resolved,
+            runtime_dir=rt_dir,
+            profile=profile,
+            trusted_compose_roots=trusted_roots,
+            read_only_workspace=read_only_workspace,
+            extra_env=extra_env,
+        )
+        try:
+            compose.up_and_bootstrap(
+                stack,
+                profile=profile,
+                include_setup=True,
+                secrets_to_redact=secrets_to_redact,
+                max_output_bytes=max_output_bytes,
+            )
+            return compose.exec_in_application(
+                stack,
+                command_argv=command_argv,
+                profile=profile,
+                timeout_seconds=timeout_seconds,
+                secrets_to_redact=secrets_to_redact,
+                max_output_bytes=max_output_bytes,
+            )
+        finally:
+            try:
+                compose.down_stack(stack, best_effort=True)
+            finally:
+                shutil.rmtree(rt_dir, ignore_errors=True)
+
     def execute_in_container(
         self,
         *,
@@ -305,10 +478,27 @@ class DockerSandboxRunner:
         extra_env: Mapping[str, str] | None = None,
         secrets_to_redact: Iterable[str] = (),
         max_output_bytes: int = 65536,
+        generation: int | None = None,
     ) -> CommandOutput:
-        """Execute a command inside a hardened disposable Docker container."""
+        """Execute a command inside a hardened disposable container or Compose stack."""
+        if profile.sandbox_mode == "compose":
+            return self._execute_via_compose(
+                run_id=run_id,
+                role=role,
+                workspace_dir=workspace_dir,
+                command_argv=command_argv,
+                profile=profile,
+                read_only_workspace=read_only_workspace,
+                timeout_seconds=timeout_seconds,
+                extra_env=extra_env,
+                secrets_to_redact=secrets_to_redact,
+                max_output_bytes=max_output_bytes,
+                generation=generation,
+            )
         safe_run = validate_safe_identifier(run_id, "run_id")
-        container_name = f"orrry-{safe_run}-{role}-{uuid.uuid4().hex[:8]}"
+        safe_gen = _validate_generation(generation)
+        gen_part = f"g{safe_gen}-" if safe_gen is not None else ""
+        container_name = f"orrry-{safe_run}-{gen_part}{role}-{uuid.uuid4().hex[:8]}"
         effective_timeout = (
             profile.limits.default_command_timeout_seconds
             if timeout_seconds is None
@@ -327,6 +517,7 @@ class DockerSandboxRunner:
             allow_network=allow_network,
             network_name=network_name,
             extra_env=extra_env,
+            generation=safe_gen,
         )
 
         started = time.monotonic()
@@ -385,6 +576,7 @@ class DockerSandboxRunner:
         extra_env: Mapping[str, str] | None = None,
         secrets_to_redact: Iterable[str] = (),
         max_output_bytes: int = 65536,
+        generation: int | None = None,
     ) -> CommandOutput:
         """Run a trusted check defined in RepositoryProfile (no arbitrary shell)."""
         check: CheckConfig | None = next(
@@ -397,17 +589,20 @@ class DockerSandboxRunner:
             )
 
         effective_ro = (role == "baseline") if read_only_workspace is None else read_only_workspace
-        return self.execute_in_container(
-            run_id=run_id,
-            role=role,
-            workspace_dir=workspace_dir,
-            command_argv=check.argv,
-            profile=profile,
-            read_only_workspace=effective_ro,
-            timeout_seconds=check.timeout_seconds,
-            allow_network=False,
-            network_name=network_name,
-            extra_env=extra_env,
-            secrets_to_redact=secrets_to_redact,
-            max_output_bytes=max_output_bytes,
-        )
+        exec_kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "role": role,
+            "workspace_dir": workspace_dir,
+            "command_argv": check.argv,
+            "profile": profile,
+            "read_only_workspace": effective_ro,
+            "timeout_seconds": check.timeout_seconds,
+            "allow_network": False,
+            "network_name": network_name,
+            "extra_env": extra_env,
+            "secrets_to_redact": secrets_to_redact,
+            "max_output_bytes": max_output_bytes,
+        }
+        if generation is not None:
+            exec_kwargs["generation"] = generation
+        return self.execute_in_container(**exec_kwargs)

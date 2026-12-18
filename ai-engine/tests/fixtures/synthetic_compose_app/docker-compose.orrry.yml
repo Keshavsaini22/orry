@@ -1,0 +1,32 @@
+services:
+  db:
+    image: postgres@sha256:7062a2109c4b51f3c792c7ea01e83ed12ef9a980886e3b3d380a7d2e5f6ce3f5
+    user: "70:70"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: app
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  app:
+    image: node@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+    user: "1000:1000"
+    working_dir: /workspace
+    command: ["node", "-e", "setInterval(() => {}, 30000)"]
+    depends_on:
+      - db
+    environment:
+      PGHOST: "${PGHOST}"
+      PGPORT: "${PGPORT}"
+      PGDATABASE: "${PGDATABASE}"
+      PGUSER: "${PGUSER}"
+    volumes:
+      - "${ORRRY_WORKSPACE_DIR}:/workspace"
+
+networks:
+  default:
+    internal: true
+
+volumes:
+  pgdata: {}

@@ -99,7 +99,7 @@ def _require_docker_and_pg() -> tuple[DockerSandboxRunner, str]:
 
     with connect_postgres_dict_rows(dsn) as conn, conn.transaction():
         conn.execute(
-            "DROP TABLE IF EXISTS runs, schema_migrations, "
+            "DROP TABLE IF EXISTS jobs, runs, schema_migrations, "
             "checkpoints, checkpoint_blobs, checkpoint_writes, checkpoint_migrations CASCADE"
         )
     setup_database(dsn, MIGRATIONS_DIR)

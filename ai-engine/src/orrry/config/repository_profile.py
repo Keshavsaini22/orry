@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from orrry.config.engine import ENV_VAR_NAME_RE, ConfigError
 from orrry.domain.validation import (
+    SHA256_HEX_RE,
     SafeIdentifier,
     StrictModel,
     canonical_json_sha256,
@@ -22,6 +24,21 @@ from orrry.domain.validation import (
 PINNED_IMAGE_DIGEST_RE = re.compile(r"^.+@sha256:[0-9a-f]{64}$")
 BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(:[0-9]{1,5})?$")
+BLOCKED_COMPOSE_ENV_KEYS = frozenset(
+    {
+        "ORRRY_DATABASE_DSN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "DOCKER_HOST",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        "GIT_ASKPASS",
+    }
+)
 
 
 def _validate_argv(argv: list[str], label: str) -> list[str]:
@@ -77,6 +94,133 @@ class NetworkPolicy(StrictModel):
                 raise ValueError(f"invalid setup host: {host!r}")
         return hosts
 
+    @model_validator(mode="after")
+    def _reject_unrestricted_setup_egress(self) -> NetworkPolicy:
+        if self.allow_egress_in_setup and not self.allowed_setup_hosts:
+            raise ValueError(
+                "allow_egress_in_setup=True requires explicit allowed_setup_hosts; "
+                "unrestricted setup egress is disallowed"
+            )
+        return self
+
+
+class ComposeReadinessCheck(StrictModel):
+    """Bounded readiness probe executed inside a Compose service before verification."""
+
+    service: SafeIdentifier
+    command: list[str] | None = Field(default=None, min_length=1, max_length=64)
+    use_compose_healthcheck: bool = False
+    timeout_seconds: int = Field(default=60, ge=2, le=600)
+    interval_seconds: float = Field(default=1.0, gt=0.1, le=30.0)
+
+    @field_validator("service")
+    @classmethod
+    def _check_service(cls, value: str) -> str:
+        return validate_safe_identifier(value, "compose.readiness.service")
+
+    @field_validator("command")
+    @classmethod
+    def _check_command(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _validate_argv(value, "compose.readiness.command")
+
+    @model_validator(mode="after")
+    def _check_probe_mode(self) -> ComposeReadinessCheck:
+        if self.command is None and not self.use_compose_healthcheck:
+            raise ValueError(
+                "ComposeReadinessCheck requires either command argv or use_compose_healthcheck=True"
+            )
+        return self
+
+
+class ComposeProfileConfig(StrictModel):
+    """Trusted Docker Compose sandbox configuration extending RepositoryProfile."""
+
+    compose_file: str = Field(min_length=1, max_length=256)
+    application_service: SafeIdentifier
+    env_template: str | None = Field(default=None, min_length=1, max_length=256)
+    env_overrides: dict[str, str] = Field(default_factory=dict, max_length=64)
+    workspace_mount_env_var: str = Field(default="ORRRY_WORKSPACE_DIR", min_length=1, max_length=64)
+    workspace_workdir: str = Field(default="/workspace", min_length=1, max_length=256)
+    setup_commands: list[list[str]] = Field(default_factory=list, max_length=32)
+    migration_commands: list[list[str]] = Field(default_factory=list, max_length=32)
+    seed_commands: list[list[str]] = Field(default_factory=list, max_length=32)
+    start_service_commands: list[list[str]] = Field(default_factory=list, max_length=16)
+    readiness_checks: list[ComposeReadinessCheck] = Field(default_factory=list, max_length=16)
+    read_only_paths: list[str] = Field(default_factory=list, max_length=64)
+    compose_file_sha256: str | None = None
+    env_template_sha256: str | None = None
+
+    @field_validator("compose_file")
+    @classmethod
+    def _check_compose_file(cls, value: str) -> str:
+        return validate_relative_path(value, "compose.compose_file")
+
+    @field_validator("application_service")
+    @classmethod
+    def _check_app_service(cls, value: str) -> str:
+        return validate_safe_identifier(value, "compose.application_service")
+
+    @field_validator("env_template")
+    @classmethod
+    def _check_env_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_relative_path(value, "compose.env_template")
+
+    @field_validator("workspace_mount_env_var")
+    @classmethod
+    def _check_ws_env_var(cls, value: str) -> str:
+        if not ENV_VAR_NAME_RE.match(value):
+            raise ValueError(f"Invalid env var name for workspace_mount_env_var: {value!r}")
+        return value
+
+    @field_validator("workspace_workdir")
+    @classmethod
+    def _check_workdir(cls, value: str) -> str:
+        if not value.startswith("/") or any(c.isspace() for c in value) or "\x00" in value:
+            raise ValueError(f"workspace_workdir must be an absolute POSIX path: {value!r}")
+        return value
+
+    @field_validator("env_overrides")
+    @classmethod
+    def _check_env_overrides(cls, mapping: dict[str, str]) -> dict[str, str]:
+        for key, val in mapping.items():
+            if not ENV_VAR_NAME_RE.match(key):
+                raise ValueError(f"Invalid compose env_override key: {key!r}")
+            if key in BLOCKED_COMPOSE_ENV_KEYS:
+                raise ValueError(f"Env key {key!r} is prohibited in compose env_overrides")
+            if "\n" in val or "\r" in val or "\x00" in val or "${" in val:
+                raise ValueError(
+                    f"Unsafe control sequence or interpolation in env_override {key!r}"
+                )
+        return mapping
+
+    @field_validator(
+        "setup_commands",
+        "migration_commands",
+        "seed_commands",
+        "start_service_commands",
+    )
+    @classmethod
+    def _check_compose_commands(cls, commands: list[list[str]]) -> list[list[str]]:
+        return [_validate_argv(cmd, "compose") for cmd in commands]
+
+    @field_validator("read_only_paths")
+    @classmethod
+    def _check_ro_paths(cls, paths: list[str]) -> list[str]:
+        return [validate_relative_path(p, "compose.read_only_path") for p in paths]
+
+    @field_validator("compose_file_sha256", "env_template_sha256")
+    @classmethod
+    def _check_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not SHA256_HEX_RE.match(value):
+            raise ValueError(f"Expected 64-char hex SHA-256 digest, got {value!r}")
+        return value
+
 
 class RepositoryProfile(StrictModel):
     """Operator-owned, versioned profile for an authorized repository."""
@@ -96,6 +240,16 @@ class RepositoryProfile(StrictModel):
     secret_refs: list[str] = Field(default_factory=list, max_length=32)
     limits: ResourceLimits = Field(default_factory=ResourceLimits)
     network: NetworkPolicy = Field(default_factory=NetworkPolicy)
+    sandbox_mode: Literal["docker", "compose"] = "docker"
+    compose: ComposeProfileConfig | None = None
+
+    @model_validator(mode="after")
+    def _check_sandbox_mode_compose(self) -> RepositoryProfile:
+        if self.sandbox_mode == "compose" and self.compose is None:
+            raise ValueError("compose configuration is required when sandbox_mode='compose'")
+        if self.sandbox_mode == "docker" and self.compose is not None:
+            raise ValueError("compose configuration is only allowed when sandbox_mode='compose'")
+        return self
 
     @field_validator("repository_id")
     @classmethod
@@ -176,8 +330,33 @@ class RepositoryProfile(StrictModel):
         return checks
 
     def canonical_hash(self) -> str:
-        """Return deterministic SHA-256 hash of this profile."""
-        return canonical_json_sha256(self)
+        """Return deterministic SHA-256 hash preserving Phase 1 hashes for docker mode."""
+        data = self.model_dump(mode="json")
+        if self.sandbox_mode == "docker" and self.compose is None:
+            data.pop("sandbox_mode", None)
+            data.pop("compose", None)
+        return canonical_json_sha256(data)
+
+
+def _read_and_hash_profile_asset(root: Path, rel_path: str, label: str) -> str:
+    validate_relative_path(rel_path, label)
+    asset = root / rel_path
+    cur = root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ConfigError(f"{label} must not traverse symlinks: {rel_path}")
+    resolved = asset.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ConfigError(f"{label} escaped profiles directory: {rel_path}") from exc
+    if not resolved.is_file():
+        raise ConfigError(f"{label} is not a regular file: {resolved}")
+    data = resolved.read_bytes()
+    if len(data) > 1024 * 1024:
+        raise ConfigError(f"{label} exceeds 1 MiB size limit: {rel_path}")
+    return hashlib.sha256(data).hexdigest()
 
 
 def load_repository_profile(
@@ -229,5 +408,37 @@ def load_repository_profile(
         raise ConfigError(
             f"Profile repository_id {profile.repository_id!r} does not match requested {safe_id!r}"
         )
+
+    if profile.sandbox_mode == "compose" and profile.compose is not None:
+        compose_updates: dict[str, str] = {}
+        cf_candidate = root / profile.compose.compose_file
+        if cf_candidate.exists() or cf_candidate.is_symlink():
+            cf_sha = _read_and_hash_profile_asset(
+                root, profile.compose.compose_file, "compose.compose_file"
+            )
+            if (
+                profile.compose.compose_file_sha256 is not None
+                and profile.compose.compose_file_sha256 != cf_sha
+            ):
+                raise ConfigError("compose_file SHA-256 does not match profile compose_file_sha256")
+            compose_updates["compose_file_sha256"] = cf_sha
+        if profile.compose.env_template is not None:
+            env_candidate = root / profile.compose.env_template
+            if env_candidate.exists() or env_candidate.is_symlink():
+                env_sha = _read_and_hash_profile_asset(
+                    root, profile.compose.env_template, "compose.env_template"
+                )
+                if (
+                    profile.compose.env_template_sha256 is not None
+                    and profile.compose.env_template_sha256 != env_sha
+                ):
+                    raise ConfigError(
+                        "env_template SHA-256 does not match profile env_template_sha256"
+                    )
+                compose_updates["env_template_sha256"] = env_sha
+        if compose_updates:
+            profile = profile.model_copy(
+                update={"compose": profile.compose.model_copy(update=compose_updates)}
+            )
 
     return profile, profile.canonical_hash()

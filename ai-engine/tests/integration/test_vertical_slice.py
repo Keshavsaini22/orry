@@ -259,7 +259,7 @@ def test_vertical_slice_investigates_and_confirms_reproduction_in_docker() -> No
             assert result.reproduction_status == ReproductionStatus.REPRODUCED
             assert result.base_commit == buggy_sha
             assert result.usage.tool_calls == 4
-            assert result.usage.model_calls == 1
+            assert result.usage.model_calls == 4
             assert any(a.kind == "frozen_reproduction" for a in result.artifacts)
             assert any(a.kind == "report" for a in result.artifacts)
 
@@ -352,7 +352,7 @@ def test_evidence_gate_rejects_passing_test_and_falls_back_after_retries() -> No
             assert result.outcome == Outcome.RESEARCH_COMPLETED
             assert result.reproduction_status == ReproductionStatus.NOT_REPRODUCED
             assert len(result.checks) == 2
-            assert result.usage.model_calls == 2
+            assert result.usage.model_calls == 4
         finally:
             remove_tree_force(root)
 

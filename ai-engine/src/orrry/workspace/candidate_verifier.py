@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 from pydantic import Field
 
@@ -75,6 +76,12 @@ def validate_candidate_diff(
 
     norm_frozen = frozen_repro_path.strip("/") if frozen_repro_path else None
     resolved_cand = candidate_dir.resolve()
+    protected_compose: set[str] = set()
+    if profile.compose is not None:
+        protected_compose.add(profile.compose.compose_file.strip("/"))
+        if profile.compose.env_template is not None:
+            protected_compose.add(profile.compose.env_template.strip("/"))
+        protected_compose.update(p.strip("/") for p in profile.compose.read_only_paths)
 
     for rel in changed_files:
         norm_rel = rel.strip("/")
@@ -82,7 +89,7 @@ def validate_candidate_diff(
         if any(p in ("", ".", "..", ".git") for p in parts):
             violations.append(f"Disallowed path segment in diff: {rel}")
             continue
-        if Path(norm_rel).name in PROTECTED_CONFIG_NAMES:
+        if Path(norm_rel).name in PROTECTED_CONFIG_NAMES or norm_rel in protected_compose:
             violations.append(f"Modified protected config/lockfile: {rel}")
         if norm_frozen and norm_rel == norm_frozen:
             violations.append(f"Modified frozen reproduction test: {rel}")
@@ -134,6 +141,8 @@ def verify_candidate_patch_and_checks(
     frozen_repro_artifact: ArtifactRef,
     secrets_to_redact: Iterable[str] = (),
     max_output_bytes: int = 65536,
+    generation: int | None = None,
+    artifact_prefix: str = "",
 ) -> VerificationOutcome:
     """Independently verify candidate patch integrity, red-to-green test, and profile checks."""
     secrets = tuple(secrets_to_redact)
@@ -144,7 +153,7 @@ def verify_candidate_patch_and_checks(
         run_id,
         artifact_id=f"candidate-patch-{attempt}",
         kind="patch",
-        relative_path=f"patches/candidate_attempt_{attempt}.diff",
+        relative_path=f"{artifact_prefix}patches/candidate_attempt_{attempt}.diff",
         text=scrubbed_diff if scrubbed_diff else "(empty diff)\n",
         allow_overwrite=True,
     )
@@ -212,16 +221,19 @@ def verify_candidate_patch_and_checks(
         dest_test.parent.mkdir(parents=True, exist_ok=True)
         dest_test.write_bytes(frozen_bytes)
 
-        repro_out = runner.execute_in_container(
-            run_id=run_id,
-            role="candidate",
-            workspace_dir=repro_verify_ws,
-            command_argv=[*profile.reproduction_runner, frozen_repro_path],
-            profile=profile,
-            read_only_workspace=True,
-            secrets_to_redact=secrets,
-            max_output_bytes=max_output_bytes,
-        )
+        repro_kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "role": "candidate",
+            "workspace_dir": repro_verify_ws,
+            "command_argv": [*profile.reproduction_runner, frozen_repro_path],
+            "profile": profile,
+            "read_only_workspace": True,
+            "secrets_to_redact": secrets,
+            "max_output_bytes": max_output_bytes,
+        }
+        if generation is not None:
+            repro_kwargs["generation"] = generation
+        repro_out = runner.execute_in_container(**repro_kwargs)
     finally:
         remove_tree_force(repro_verify_ws)
 
@@ -234,7 +246,7 @@ def verify_candidate_patch_and_checks(
         run_id,
         artifact_id=f"verify-repro-{attempt}",
         kind="verification_log",
-        relative_path=f"evidence/verify_attempt_{attempt}_repro.log",
+        relative_path=f"{artifact_prefix}evidence/verify_attempt_{attempt}_repro.log",
         text=repro_log_text,
         allow_overwrite=True,
     )
@@ -263,16 +275,19 @@ def verify_candidate_patch_and_checks(
     )
 
     for check_cfg in profile.checks:
-        out = runner.run_profile_check(
-            run_id=run_id,
-            role="candidate",
-            workspace_dir=candidate_dir,
-            profile=profile,
-            check_name=check_cfg.name,
-            read_only_workspace=True,
-            secrets_to_redact=secrets,
-            max_output_bytes=max_output_bytes,
-        )
+        check_kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "role": "candidate",
+            "workspace_dir": candidate_dir,
+            "profile": profile,
+            "check_name": check_cfg.name,
+            "read_only_workspace": True,
+            "secrets_to_redact": secrets,
+            "max_output_bytes": max_output_bytes,
+        }
+        if generation is not None:
+            check_kwargs["generation"] = generation
+        out = runner.run_profile_check(**check_kwargs)
         log_text = (
             f"attempt={attempt}\ncheck={check_cfg.name}\nrequired={check_cfg.required}\n"
             f"exit_code={out.exit_code}\ntimed_out={out.timed_out}\n"
@@ -282,7 +297,7 @@ def verify_candidate_patch_and_checks(
             run_id,
             artifact_id=f"verify-{check_cfg.name}-{attempt}",
             kind="verification_log",
-            relative_path=f"evidence/verify_attempt_{attempt}_{check_cfg.name}.log",
+            relative_path=f"{artifact_prefix}evidence/verify_attempt_{attempt}_{check_cfg.name}.log",
             text=log_text,
             allow_overwrite=True,
         )

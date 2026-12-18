@@ -74,35 +74,94 @@ class RunBudgetEnforcer:
             self._emit_update()
             return self._usage.tool_calls
 
-    def reserve_model_call(self, *, estimated_cost_usd: float = 0.0) -> int:
-        """Reserve one model call before invocation."""
+    def flush_active_time(self) -> UsageSummary:
+        """Persist current cumulative active time snapshot without charging extra operations."""
+        with self._lock:
+            snap = self.snapshot()
+            if self._on_update is not None:
+                self._on_update(snap)
+            return snap
+
+    def reserve_model_call(self, *, estimated_cost_usd: float | None = None) -> int:
+        """Reserve one model request before outbound invocation without refunding on crash."""
         with self._lock:
             self.check_time_budget()
-            projected = self._usage.estimated_cost_usd + max(0.0, estimated_cost_usd)
+            if estimated_cost_usd is None:
+                if self._limits.require_known_pricing:
+                    raise BudgetExceededError(
+                        "Model pricing is unconfigured; cannot enforce monetary budget limit"
+                    )
+                self._usage.cost_estimation_status = "unknown_pricing"
+                self._usage.model_calls += 1
+                self._emit_update()
+                return self._usage.model_calls
+
+            reserve = max(0.0, float(estimated_cost_usd))
+            projected = self._usage.estimated_cost_usd + reserve
             if projected > self._limits.max_estimated_cost_usd:
                 raise BudgetExceededError(
                     "Estimated model cost budget exceeded "
                     f"(${projected:.4f} > ${self._limits.max_estimated_cost_usd:.2f})"
                 )
+            if (
+                self._usage.model_calls == 0
+                or self._usage.cost_estimation_status != "unknown_pricing"
+            ):
+                self._usage.cost_estimation_status = "estimated"
             self._usage.model_calls += 1
-            self._usage.estimated_cost_usd = projected
+            self._usage.estimated_cost_usd = round(projected, 8)
             self._emit_update()
             return self._usage.model_calls
+
+    def reconcile_model_usage(
+        self,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        reserved_cost_usd: float | None = None,
+        actual_cost_usd: float | None = None,
+    ) -> UsageSummary:
+        """Record tokens and reconcile only this request's prior reservation."""
+        with self._lock:
+            self._usage.input_tokens += max(0, input_tokens)
+            self._usage.output_tokens += max(0, output_tokens)
+            if actual_cost_usd is not None:
+                actual = max(0.0, float(actual_cost_usd))
+                if reserved_cost_usd is not None:
+                    reserved = max(0.0, float(reserved_cost_usd))
+                    self._usage.estimated_cost_usd = round(
+                        max(0.0, self._usage.estimated_cost_usd - reserved + actual),
+                        8,
+                    )
+                else:
+                    self._usage.estimated_cost_usd = round(
+                        self._usage.estimated_cost_usd + actual,
+                        8,
+                    )
+                if (
+                    self._usage.model_calls == 0
+                    or self._usage.cost_estimation_status != "unknown_pricing"
+                ):
+                    self._usage.cost_estimation_status = "estimated"
+            elif reserved_cost_usd is None:
+                self._usage.cost_estimation_status = "unknown_pricing"
+            self._emit_update()
+            return self.snapshot()
 
     def record_model_usage(
         self,
         *,
         input_tokens: int = 0,
         output_tokens: int = 0,
-        actual_cost_usd: float = 0.0,
+        actual_cost_usd: float | None = None,
     ) -> UsageSummary:
         """Record observed token usage after a model invocation."""
-        with self._lock:
-            self._usage.input_tokens += max(0, input_tokens)
-            self._usage.output_tokens += max(0, output_tokens)
-            self._usage.estimated_cost_usd += max(0.0, actual_cost_usd)
-            self._emit_update()
-            return self.snapshot()
+        return self.reconcile_model_usage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            reserved_cost_usd=None,
+            actual_cost_usd=actual_cost_usd,
+        )
 
     def reserve_fix_attempt(self) -> int:
         """Reserve one implementation fix attempt."""

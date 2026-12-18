@@ -30,7 +30,7 @@ def run_verification_stage(state: WorkflowState, deps: WorkflowDependencies) -> 
         run_id=request.run_id,
         attempt=state["fix_attempt"],
         candidate_dir=Path(cand_dir_str),
-        workspace_parent=deps.workspace_root.resolve() / request.run_id,
+        workspace_parent=deps.run_workspace_dir(request.run_id),
         profile=profile,
         artifacts=deps.artifacts,
         runner=deps.runner,
@@ -38,6 +38,8 @@ def run_verification_stage(state: WorkflowState, deps: WorkflowDependencies) -> 
         frozen_repro_artifact=frozen_ref,
         secrets_to_redact=deps.collect_secrets(),
         max_output_bytes=deps.config.budgets.max_output_bytes,
+        generation=deps.execution_generation,
+        artifact_prefix=deps.artifact_prefix(),
     )
 
     prior_gate_checks = [

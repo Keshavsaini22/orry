@@ -21,3 +21,11 @@ class RunConflictError(PersistenceError):
 
 class RunLockError(PersistenceError):
     """Raised when the single-run advisory lock cannot be acquired."""
+
+
+class OwnershipLostError(PersistenceError):
+    """Raised when a worker no longer owns the active lease or execution generation."""
+
+
+class JobTransitionError(PersistenceError):
+    """Raised when a requested job lifecycle transition violates scheduling rules."""

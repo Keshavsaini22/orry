@@ -106,7 +106,7 @@ def run_finalize_stage(state: WorkflowState, deps: WorkflowDependencies) -> dict
         request.run_id,
         artifact_id="investigation-report",
         kind="report",
-        relative_path="report.md",
+        relative_path=deps.artifact_relpath("report.md"),
         text=report_md,
         allow_overwrite=True,
     )
@@ -117,12 +117,14 @@ def run_finalize_stage(state: WorkflowState, deps: WorkflowDependencies) -> dict
         request.run_id,
         artifact_id="run-result",
         kind="result",
-        relative_path="result.json",
+        relative_path=deps.artifact_relpath("result.json"),
         payload=final_result.to_json_dict(),
         allow_overwrite=True,
     )
 
-    if deps.run_store is not None:
+    if deps.terminal_committer is not None:
+        deps.terminal_committer(final_result, result_ref.relative_path)
+    elif deps.run_store is not None:
         deps.run_store.reconcile_terminal_run(final_result, result_ref=result_ref.relative_path)
 
     return {"result": final_result.to_json_dict()}

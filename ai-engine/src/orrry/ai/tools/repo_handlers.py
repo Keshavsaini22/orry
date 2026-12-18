@@ -6,7 +6,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from orrry.ai.tools.policy_gateway import (
     GuardedToolExecutor,
@@ -232,8 +232,19 @@ class WorkspaceToolKit:
         return f"Updated {relative_path}", None
 
     def _assert_writable_target(self, relative_path: str, target: Path) -> None:
+        norm_rel = relative_path.strip("/")
         if target.name in PROTECTED_CONFIG_NAMES:
             raise ToolPolicyError(f"Modifying protected file is prohibited: {relative_path}")
+        compose_cfg = self._exec.profile.compose
+        if compose_cfg is not None:
+            protected = {compose_cfg.compose_file.strip("/")}
+            if compose_cfg.env_template is not None:
+                protected.add(compose_cfg.env_template.strip("/"))
+            protected.update(p.strip("/") for p in compose_cfg.read_only_paths)
+            if norm_rel in protected:
+                raise ToolPolicyError(
+                    f"Modifying protected Compose file/path is prohibited: {relative_path}"
+                )
         if not is_within_allowed_write_paths(relative_path, self._exec.profile.allowed_write_paths):
             raise ToolPolicyError(f"Path {relative_path!r} is outside profile allowed_write_paths")
 
@@ -271,16 +282,19 @@ class WorkspaceToolKit:
         runner_role: Literal["baseline", "candidate"] = (
             "candidate" if self._exec.role == "implement" else "baseline"
         )
-        out = self._exec.runner.run_profile_check(
-            run_id=self._exec.run_id,
-            role=runner_role,
-            workspace_dir=target_ws,
-            profile=self._exec.profile,
-            check_name=check_name,
-            read_only_workspace=True,
-            secrets_to_redact=self._exec.secrets,
-            max_output_bytes=self._exec.budget.limits.max_output_bytes,
-        )
+        check_kwargs: dict[str, Any] = {
+            "run_id": self._exec.run_id,
+            "role": runner_role,
+            "workspace_dir": target_ws,
+            "profile": self._exec.profile,
+            "check_name": check_name,
+            "read_only_workspace": True,
+            "secrets_to_redact": self._exec.secrets,
+            "max_output_bytes": self._exec.budget.limits.max_output_bytes,
+        }
+        if self._exec.generation is not None:
+            check_kwargs["generation"] = self._exec.generation
+        out = self._exec.runner.run_profile_check(**check_kwargs)
         report_text = (
             f"check={check_name}\nrole={runner_role}\nexit_code={out.exit_code}\n"
             f"timed_out={out.timed_out}\nduration_seconds={out.duration_seconds:.3f}\n"
@@ -311,16 +325,19 @@ class WorkspaceToolKit:
             raise ToolPolicyError(f"Reproduction test file not found: {test_path}")
 
         argv = [*self._exec.profile.reproduction_runner, test_path]
-        out = self._exec.runner.execute_in_container(
-            run_id=self._exec.run_id,
-            role="reproduction",
-            workspace_dir=self._exec.reproduction_dir,
-            command_argv=argv,
-            profile=self._exec.profile,
-            read_only_workspace=False,
-            secrets_to_redact=self._exec.secrets,
-            max_output_bytes=self._exec.budget.limits.max_output_bytes,
-        )
+        repro_kwargs: dict[str, Any] = {
+            "run_id": self._exec.run_id,
+            "role": "reproduction",
+            "workspace_dir": self._exec.reproduction_dir,
+            "command_argv": argv,
+            "profile": self._exec.profile,
+            "read_only_workspace": False,
+            "secrets_to_redact": self._exec.secrets,
+            "max_output_bytes": self._exec.budget.limits.max_output_bytes,
+        }
+        if self._exec.generation is not None:
+            repro_kwargs["generation"] = self._exec.generation
+        out = self._exec.runner.execute_in_container(**repro_kwargs)
         report_text = (
             f"test_path={test_path}\nargv={argv}\nexit_code={out.exit_code}\n"
             f"timed_out={out.timed_out}\nduration_seconds={out.duration_seconds:.3f}\n"

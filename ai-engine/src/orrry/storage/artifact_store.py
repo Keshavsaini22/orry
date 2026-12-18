@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,21 @@ def _ensure_no_symlinks(root: Path, relative_parts: tuple[str, ...]) -> None:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _newest_tree_mtime(directory: Path) -> float:
+    newest = directory.stat().st_mtime
+    for root, _, files in os.walk(directory):
+        root_path = Path(root)
+        if root_path.is_symlink():
+            continue
+        newest = max(newest, root_path.stat().st_mtime)
+        for fname in files:
+            fpath = root_path / fname
+            if fpath.is_symlink():
+                continue
+            newest = max(newest, fpath.stat().st_mtime)
+    return newest
 
 
 class ArtifactStore:
@@ -189,8 +205,9 @@ class ArtifactStore:
         older_than_days: int,
         dry_run: bool = False,
         now_epoch: float | None = None,
+        run_action: Callable[[str, float, Path, bool], bool] | None = None,
     ) -> list[str]:
-        """Remove run artifact directories whose mtime is older than retention days."""
+        """Remove run artifact directories whose newest mtime is older than retention days."""
         if older_than_days < 0:
             raise ArtifactError("older_than_days must be >= 0")
         now = time.time() if now_epoch is None else now_epoch
@@ -200,8 +217,12 @@ class ArtifactStore:
         for entry in sorted(self._root.iterdir(), key=lambda p: p.name):
             if entry.is_symlink() or not entry.is_dir():
                 continue
-            stat_res = entry.stat()
-            if stat_res.st_mtime <= cutoff:
+            if run_action is not None:
+                if _newest_tree_mtime(entry) > cutoff:
+                    continue
+                if run_action(entry.name, cutoff, entry, dry_run):
+                    pruned.append(entry.name)
+            elif entry.stat().st_mtime <= cutoff:
                 pruned.append(entry.name)
                 if not dry_run:
                     shutil.rmtree(entry)

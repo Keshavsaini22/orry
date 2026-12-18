@@ -1,5 +1,11 @@
 """Pure domain contracts, validation helpers, and deterministic hashing."""
 
+from orrry.domain.job_contracts import (
+    ALLOWED_JOB_TRANSITIONS,
+    TERMINAL_JOB_STATUSES,
+    JobRecord,
+    JobStatus,
+)
 from orrry.domain.review_contracts import (
     FindingSeverity,
     ReviewFinding,
@@ -34,6 +40,7 @@ from orrry.domain.validation import (
 )
 
 __all__ = [
+    "ALLOWED_JOB_TRANSITIONS",
     "ArtifactRef",
     "BoundedText",
     "CheckResult",
@@ -42,6 +49,8 @@ __all__ = [
     "HEX_SHA_RE",
     "IDENTIFIER_RE",
     "IssueInput",
+    "JobRecord",
+    "JobStatus",
     "Outcome",
     "PROTECTED_CONFIG_NAMES",
     "ReproductionStatus",
@@ -55,6 +64,7 @@ __all__ = [
     "SHORT_OR_FULL_SHA_RE",
     "SafeIdentifier",
     "StrictModel",
+    "TERMINAL_JOB_STATUSES",
     "UsageSummary",
     "canonical_json_sha256",
     "is_within_allowed_write_paths",

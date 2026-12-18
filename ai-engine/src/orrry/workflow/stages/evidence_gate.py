@@ -69,12 +69,14 @@ def run_evidence_gate_stage(state: WorkflowState, deps: WorkflowDependencies) ->
         request.run_id,
         artifact_id=f"frozen-repro-{state['attempt']}",
         kind="frozen_reproduction",
-        relative_path=f"frozen_reproduction/attempt_{state['attempt']}_{Path(repro_path).name}",
+        relative_path=deps.artifact_relpath(
+            f"frozen_reproduction/attempt_{state['attempt']}_{Path(repro_path).name}"
+        ),
         data=frozen_bytes,
         allow_overwrite=True,
     )
 
-    gate_ws_parent = deps.workspace_root.resolve() / request.run_id
+    gate_ws_parent = deps.run_workspace_dir(request.run_id)
     gate_ws = gate_ws_parent / f"gate_verify_{state['attempt']}"
     if gate_ws.exists():
         remove_tree_force(gate_ws)
@@ -93,16 +95,19 @@ def run_evidence_gate_stage(state: WorkflowState, deps: WorkflowDependencies) ->
         dest_test.write_bytes(frozen_bytes)
 
         gate_argv = [*profile.reproduction_runner, repro_path]
-        out = deps.runner.execute_in_container(
-            run_id=request.run_id,
-            role="baseline",
-            workspace_dir=gate_ws,
-            command_argv=gate_argv,
-            profile=profile,
-            read_only_workspace=True,
-            secrets_to_redact=deps.collect_secrets(),
-            max_output_bytes=deps.config.budgets.max_output_bytes,
-        )
+        gate_kwargs: dict[str, Any] = {
+            "run_id": request.run_id,
+            "role": "baseline",
+            "workspace_dir": gate_ws,
+            "command_argv": gate_argv,
+            "profile": profile,
+            "read_only_workspace": True,
+            "secrets_to_redact": deps.collect_secrets(),
+            "max_output_bytes": deps.config.budgets.max_output_bytes,
+        }
+        if deps.execution_generation is not None:
+            gate_kwargs["generation"] = deps.execution_generation
+        out = deps.runner.execute_in_container(**gate_kwargs)
     finally:
         remove_tree_force(gate_ws)
 
@@ -116,7 +121,7 @@ def run_evidence_gate_stage(state: WorkflowState, deps: WorkflowDependencies) ->
         request.run_id,
         artifact_id=f"gate-log-{state['attempt']}",
         kind="gate_verification",
-        relative_path=f"evidence/gate_attempt_{state['attempt']}.log",
+        relative_path=deps.artifact_relpath(f"evidence/gate_attempt_{state['attempt']}.log"),
         text=log_text,
         allow_overwrite=True,
     )

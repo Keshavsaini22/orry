@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -13,6 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from orrry.config.repository_profile import RepositoryProfile
 from orrry.domain.run_contracts import RunRequest, RunResult
 from orrry.security.budget_guard import RunBudgetEnforcer
+from orrry.storage.errors import OwnershipLostError
 from orrry.workflow.stages.evidence_gate import (
     route_after_evidence_gate,
     run_evidence_gate_stage,
@@ -31,6 +33,18 @@ from orrry.workflow.state import (
 from orrry.workspace.git_snapshot import remove_tree_force
 
 
+def _wrap_stage_with_ownership_check(
+    stage_fn: Callable[[WorkflowState, WorkflowDependencies], dict[str, Any]],
+    deps: WorkflowDependencies,
+) -> Callable[[WorkflowState], dict[str, Any]]:
+    def _guarded(state: WorkflowState) -> dict[str, Any]:
+        if deps.lock_health_check is not None and not deps.lock_health_check():
+            raise OwnershipLostError("Run ownership or advisory lock lost before stage boundary")
+        return stage_fn(state, deps)
+
+    return _guarded
+
+
 def build_bugfix_workflow_graph(
     deps: WorkflowDependencies,
     *,
@@ -44,13 +58,24 @@ def build_bugfix_workflow_graph(
     )
 
     builder = StateGraph(WorkflowState)
-    builder.add_node("initialize", partial(run_initialize_stage, deps=runtime_deps))
-    builder.add_node("investigate", partial(run_investigation_stage, deps=runtime_deps))
-    builder.add_node("evidence_gate", partial(run_evidence_gate_stage, deps=runtime_deps))
-    builder.add_node("implement", partial(run_implementation_stage, deps=runtime_deps))
-    builder.add_node("verify", partial(run_verification_stage, deps=runtime_deps))
-    builder.add_node("review", partial(run_review_stage, deps=runtime_deps))
-    builder.add_node("finalize", partial(run_finalize_stage, deps=runtime_deps))
+    builder.add_node(
+        "initialize", _wrap_stage_with_ownership_check(run_initialize_stage, runtime_deps)
+    )
+    builder.add_node(
+        "investigate", _wrap_stage_with_ownership_check(run_investigation_stage, runtime_deps)
+    )
+    builder.add_node(
+        "evidence_gate",
+        _wrap_stage_with_ownership_check(run_evidence_gate_stage, runtime_deps),
+    )
+    builder.add_node(
+        "implement", _wrap_stage_with_ownership_check(run_implementation_stage, runtime_deps)
+    )
+    builder.add_node(
+        "verify", _wrap_stage_with_ownership_check(run_verification_stage, runtime_deps)
+    )
+    builder.add_node("review", _wrap_stage_with_ownership_check(run_review_stage, runtime_deps))
+    builder.add_node("finalize", _wrap_stage_with_ownership_check(run_finalize_stage, runtime_deps))
 
     builder.add_edge(START, "initialize")
     builder.add_edge("initialize", "investigate")
@@ -87,11 +112,14 @@ def run_bugfix_workflow(
     """Execute or resume the Phase 1 workflow for a validated request and profile."""
     graph = build_bugfix_workflow_graph(deps, checkpointer=checkpointer)
     config = {"configurable": {"thread_id": request.run_id}}
-    run_work_dir = deps.workspace_root.resolve() / request.run_id
+    run_work_dir = deps.run_workspace_dir(request.run_id)
     try:
         graph_input = None if resume else create_initial_workflow_state(request, profile, deps)
         final_state = graph.invoke(graph_input, config=config)
         return RunResult.model_validate(final_state["result"])
     finally:
-        deps.runner.cleanup_orphans(request.run_id)
+        if deps.execution_generation is not None:
+            deps.runner.cleanup_orphans(request.run_id, generation=deps.execution_generation)
+        else:
+            deps.runner.cleanup_orphans(request.run_id)
         remove_tree_force(run_work_dir)

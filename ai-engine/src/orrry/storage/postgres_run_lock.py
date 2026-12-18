@@ -1,25 +1,67 @@
-"""PostgreSQL session-level advisory lock enforcing single-run exclusivity."""
+"""PostgreSQL session-level advisory locks for per-run and singleton supervisor exclusion."""
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from typing import Any
 
 import psycopg
 
+from orrry.domain.validation import validate_safe_identifier
 from orrry.storage.errors import RunLockError
 
 DEFAULT_RUN_LOCK_KEY = 0x4F525252595F5255
 
 
-class AdvisoryRunLock:
-    """Dedicated PostgreSQL session advisory lock for one active Phase 1 run."""
+def derive_advisory_lock_key(namespace: str, identifier: str = "") -> int:
+    """Derive a deterministic signed 64-bit PostgreSQL advisory lock key."""
+    digest = hashlib.sha256(f"{namespace}:{identifier}".encode()).digest()[:8]
+    return int.from_bytes(digest, byteorder="big", signed=True)
 
-    def __init__(self, dsn: str, *, lock_key: int = DEFAULT_RUN_LOCK_KEY) -> None:
+
+class AdvisoryRunLock:
+    """Dedicated PostgreSQL session advisory lock with connection health probing."""
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        lock_key: int = DEFAULT_RUN_LOCK_KEY,
+        resource_label: str = "global-run",
+    ) -> None:
         self._dsn = dsn
         self._lock_key = lock_key
+        self._resource_label = resource_label
         self._conn: psycopg.Connection[Any] | None = None
         self._thread_lock = threading.RLock()
+
+    @classmethod
+    def for_run(cls, dsn: str, run_id: str) -> AdvisoryRunLock:
+        """Create a deterministic namespaced advisory lock for a single scheduled run_id."""
+        safe_run = validate_safe_identifier(run_id, "run_id")
+        return cls(
+            dsn,
+            lock_key=derive_advisory_lock_key("run", safe_run),
+            resource_label=f"run:{safe_run}",
+        )
+
+    @classmethod
+    def for_supervisor(cls, dsn: str) -> AdvisoryRunLock:
+        """Create the singleton supervisor advisory lock."""
+        return cls(
+            dsn,
+            lock_key=derive_advisory_lock_key("supervisor", "singleton"),
+            resource_label="supervisor",
+        )
+
+    @property
+    def lock_key(self) -> int:
+        return self._lock_key
+
+    @property
+    def resource_label(self) -> str:
+        return self._resource_label
 
     @property
     def is_acquired(self) -> bool:
@@ -30,7 +72,9 @@ class AdvisoryRunLock:
         """Acquire the session advisory lock non-blockingly or raise RunLockError."""
         with self._thread_lock:
             if self.is_acquired:
-                raise RunLockError("AdvisoryRunLock already held by this instance")
+                raise RunLockError(
+                    f"AdvisoryRunLock ({self._resource_label}) already held by this instance"
+                )
             conn = psycopg.connect(self._dsn, autocommit=True)
             try:
                 row = conn.execute(
@@ -41,7 +85,7 @@ class AdvisoryRunLock:
                 if not acquired:
                     conn.close()
                     raise RunLockError(
-                        "Another active run or exclusive operation already holds the run lock"
+                        f"Another process already holds advisory lock for {self._resource_label!r}"
                     )
                 self._conn = conn
             except Exception:

@@ -41,7 +41,8 @@ class RunRecord(BaseModel):
     updated_at: datetime
 
 
-def _row_to_run_record(row: dict[str, Any]) -> RunRecord:
+def row_to_run_record(row: dict[str, Any]) -> RunRecord:
+    """Map a PostgreSQL dict row from `runs` into a validated RunRecord."""
     return RunRecord(
         run_id=row["run_id"],
         request=RunRequest.model_validate(row["request"]),
@@ -126,16 +127,39 @@ class PostgresRunRepository:
                     f"Run {request.run_id!r} already exists with a different request "
                     "or repository profile"
                 )
-            return _row_to_run_record(row)
+            return row_to_run_record(row)
+
+    def has_scheduled_job(self, run_id: str) -> bool:
+        """Return True if the `jobs` table exists and contains a row for run_id."""
+        with self._lock, self._conn.transaction():
+            reg = self._conn.execute("SELECT to_regclass('jobs') AS tbl").fetchone()
+            if not reg or reg["tbl"] is None:
+                return False
+            row = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE run_id = %s",
+                (run_id,),
+            ).fetchone()
+            return row is not None
+
+    def has_active_scheduled_jobs(self) -> bool:
+        """Return True if any job row is currently RUNNING or RECOVERING."""
+        with self._lock, self._conn.transaction():
+            reg = self._conn.execute("SELECT to_regclass('jobs') AS tbl").fetchone()
+            if not reg or reg["tbl"] is None:
+                return False
+            row = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE status IN ('RUNNING', 'RECOVERING') LIMIT 1"
+            ).fetchone()
+            return row is not None
 
     def get_run(self, run_id: str) -> RunRecord | None:
         """Fetch a persisted run record by run_id, or return None if absent."""
-        with self._lock:
+        with self._lock, self._conn.transaction():
             row = self._conn.execute(
                 "SELECT * FROM runs WHERE run_id = %s",
                 (run_id,),
             ).fetchone()
-            return _row_to_run_record(row) if row is not None else None
+            return row_to_run_record(row) if row is not None else None
 
     def update_run(
         self,
@@ -174,11 +198,16 @@ class PostgresRunRepository:
                 ).fetchone()
             if row is None:
                 raise PersistenceError(f"Run {run_id!r} not found")
-            return _row_to_run_record(row)
+            return row_to_run_record(row)
 
     def abandon_run(self, run_id: str) -> RunRecord:
-        """Mark a RUNNING or INTERRUPTED run as CANCELLED."""
+        """Mark an unscheduled RUNNING or INTERRUPTED historical run as CANCELLED."""
         with self._lock:
+            if self.has_scheduled_job(run_id):
+                raise RunConflictError(
+                    f"Run {run_id!r} is managed by the durable scheduler; "
+                    "use job cancellation instead of legacy abandon"
+                )
             with self._conn.transaction():
                 row = self._conn.execute(
                     """
@@ -197,7 +226,7 @@ class PostgresRunRepository:
                     f"Run {run_id!r} is in terminal status {existing.status.value} "
                     "and cannot be abandoned"
                 )
-            return _row_to_run_record(row)
+            return row_to_run_record(row)
 
     def reconcile_terminal_run(self, result: RunResult, *, result_ref: str) -> RunRecord:
         """Reconcile a persisted run row to match a durable terminal RunResult."""
@@ -220,7 +249,7 @@ class PostgresRunRepository:
 
 def connect_postgres_dict_rows(dsn: str) -> psycopg.Connection[dict[str, Any]]:
     """Open a synchronous psycopg connection returning dictionary rows."""
-    return psycopg.connect(dsn, row_factory=dict_row)
+    return psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
 
 
 @contextmanager
