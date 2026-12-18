@@ -333,8 +333,8 @@ def test_budget_retrying_chat_model_bounds_retries_and_preserves_tool_calls() ->
     mcfg = ModelConfig(
         provider="google_genai",
         model_name="gemini-3.5-flash-lite",
-        input_cost_per_1m_tokens=0.10,
-        output_cost_per_1m_tokens=0.40,
+        input_cost_per_1m_tokens=0.30,
+        output_cost_per_1m_tokens=2.50,
         max_tokens=128,
     )
     budget = RunBudgetEnforcer(BudgetConfig(max_estimated_cost_usd=1.0, max_active_minutes=5))
@@ -398,8 +398,8 @@ def test_budget_retrying_model_stops_at_max_retries_and_on_ownership_loss() -> N
     mcfg = ModelConfig(
         provider="google_genai",
         model_name="gemini-3.5-flash-lite",
-        input_cost_per_1m_tokens=0.10,
-        output_cost_per_1m_tokens=0.40,
+        input_cost_per_1m_tokens=0.30,
+        output_cost_per_1m_tokens=2.50,
     )
     # 1. Persistent 503 fails after 3 total attempts (1 initial + 2 retries).
     budget1 = RunBudgetEnforcer(BudgetConfig(max_estimated_cost_usd=1.0))
@@ -455,11 +455,11 @@ def test_budget_retrying_model_stops_at_max_retries_and_on_ownership_loss() -> N
     mcfg_tight = ModelConfig(
         provider="google_genai",
         model_name="gemini-3.5-flash-lite",
-        input_cost_per_1m_tokens=0.10,
-        output_cost_per_1m_tokens=0.40,
+        input_cost_per_1m_tokens=0.30,
+        output_cost_per_1m_tokens=2.50,
         conservative_call_cost_usd=0.008,
     )
-    budget3 = RunBudgetEnforcer(BudgetConfig(max_estimated_cost_usd=0.01))
+    budget3 = RunBudgetEnforcer(BudgetConfig(max_estimated_cost_usd=0.015))
     inner3 = _MultiTurnMockModel(
         responses=[_HttpStatusError(503, "503 transient"), AIMessage(content="never")]
     )

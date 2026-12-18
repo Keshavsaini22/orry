@@ -294,6 +294,8 @@ class WorkspaceToolKit:
         }
         if self._exec.generation is not None:
             check_kwargs["generation"] = self._exec.generation
+        if self._exec.profile.sandbox_mode == "compose":
+            check_kwargs["reuse_compose_stack"] = True
         out = self._exec.runner.run_profile_check(**check_kwargs)
         report_text = (
             f"check={check_name}\nrole={runner_role}\nexit_code={out.exit_code}\n"
@@ -337,6 +339,8 @@ class WorkspaceToolKit:
         }
         if self._exec.generation is not None:
             repro_kwargs["generation"] = self._exec.generation
+        if self._exec.profile.sandbox_mode == "compose":
+            repro_kwargs["reuse_compose_stack"] = True
         out = self._exec.runner.execute_in_container(**repro_kwargs)
         report_text = (
             f"test_path={test_path}\nargv={argv}\nexit_code={out.exit_code}\n"

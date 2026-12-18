@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import random
 import re
@@ -121,7 +122,9 @@ def create_or_get_chat_model(
         "model_provider": model_config.provider,
         "max_tokens": model_config.max_tokens,
         "timeout": model_config.timeout_seconds,
-        "max_retries": model_config.max_retries,
+        # Keep provider SDK retries disabled so every outbound attempt passes app-level
+        # BudgetRetryingChatModel reservations, deadline, and ownership checks.
+        "max_retries": 0,
     }
     if model_config.temperature is not None:
         kwargs["temperature"] = model_config.temperature
@@ -322,6 +325,9 @@ class BudgetRetryingChatModel(BaseChatModel):
     jitter_fn: Any = None
 
     def model_post_init(self, __context: Any) -> None:
+        if getattr(self.inner, "max_retries", 0):
+            with contextlib.suppress(Exception):
+                self.inner = self.inner.model_copy(update={"max_retries": 0})
         if self.profile is None:
             self.profile = getattr(self.inner, "profile", None)
 

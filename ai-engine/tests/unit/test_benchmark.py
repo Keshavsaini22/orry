@@ -471,3 +471,59 @@ def test_benchmark_distinguishes_infra_failures_from_agent_outcomes(tmp_path: Pa
     # single_agent handles BudgetExceededError or SandboxError -> infra_error or blocked
     assert comp.three_role.provider_failure_count == 0
     assert comp.single_agent.provider_failure_count == 0
+
+
+def test_benchmark_respects_aggregate_suite_allowance_and_denominators(tmp_path: Path) -> None:
+    from orrry.config import BudgetConfig, ModelConfig
+
+    cases = build_controlled_cases()[:3]
+    runner = _BenchStubRunner()
+    config = EngineConfig(
+        artifacts_dir=tmp_path / "unused",
+        skills_dir=Path(__file__).resolve().parents[2] / "skills",
+        model=ModelConfig(
+            provider="google_genai",
+            model_name="gemini-3.5-flash-lite",
+            input_cost_per_1m_tokens=0.30,
+            output_cost_per_1m_tokens=2.50,
+            max_tokens=1024,
+        ),
+        budgets=BudgetConfig(max_active_minutes=5, max_estimated_cost_usd=0.10),
+    )
+
+    def _model_factory(_c: BenchmarkCase, _m: HarnessMode) -> BaseChatModel:
+        return _BenchScriptedModel(
+            handler=lambda _msgs: AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "InvestigationOutput",
+                        "args": {"summary": "none", "confirmed_facts": ["x"]},
+                        "id": "inv",
+                    }
+                ],
+                usage_metadata={"input_tokens": 500, "output_tokens": 200, "total_tokens": 700},
+            )
+        )
+
+    # $1.00 allowance with $0.92 already consumed -> only $0.08 (< $0.10 per-run cap) remains.
+    comp = run_benchmark_suite(
+        cases,
+        work_root=tmp_path / "bench-cap",
+        config=config,
+        runner=runner,
+        model_factory=_model_factory,
+        suite_budget_usd=1.00,
+        prior_spent_usd=0.92,
+    )
+    assert comp.aborted_reason is not None
+    assert "remaining aggregate allowance" in comp.aborted_reason
+    assert comp.three_role.completed_count == 0
+    assert comp.three_role.executed_cases == 0
+    assert comp.three_role.not_executed_count == 3
+    assert comp.single_agent.not_executed_count == 3
+    md = render_benchmark_markdown(comp)
+    assert "Completed cases" in md
+    assert "Attempted cases" in md
+    assert "Verified fixes (of completed)" in md
+    assert "Verified fixes (of attempted)" in md

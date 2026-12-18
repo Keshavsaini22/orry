@@ -54,6 +54,7 @@ ExecutionStatus = Literal[
     "provider_outage",
     "budget_exhausted",
     "infra_error",
+    "interrupted",
     "not_executed",
 ]
 
@@ -98,6 +99,7 @@ class BenchmarkSummary(StrictModel):
     total_cases: int
     executed_cases: int = 0
     completed_count: int = 0
+    interrupted_count: int = 0
     not_executed_count: int = 0
     provider_failure_count: int = 0
     budget_exhausted_count: int = 0
@@ -116,24 +118,32 @@ class BenchmarkSummary(StrictModel):
     total_output_tokens: int = 0
 
     @property
+    def completed_verified_fix_rate(self) -> float:
+        return self.hidden_passed_count / self.completed_count if self.completed_count else 0.0
+
+    @property
+    def completed_reproduction_rate(self) -> float:
+        return self.reproduced_count / self.completed_count if self.completed_count else 0.0
+
+    @property
     def reproduction_rate(self) -> float:
         denom = self.executed_cases or self.total_cases
         return self.reproduced_count / denom if denom else 0.0
 
     @property
     def verified_fix_rate(self) -> float:
-        # Exclude unexecuted cases so provider outages never inflate failure rates.
+        # Attempted-case fix rate excludes unexecuted cases.
         denom = self.executed_cases or self.total_cases
         return self.hidden_passed_count / denom if denom else 0.0
 
     @property
     def false_verified_rate(self) -> float:
-        denom = self.executed_cases or self.total_cases
+        denom = self.verified_claimed_count or self.completed_count or self.executed_cases
         return self.false_verified_claims / denom if denom else 0.0
 
     @property
     def regression_rate(self) -> float:
-        denom = self.executed_cases or self.total_cases
+        denom = self.completed_count or self.executed_cases or self.total_cases
         return self.regression_count / denom if denom else 0.0
 
 
@@ -144,6 +154,9 @@ class BenchmarkComparison(StrictModel):
     single_agent: BenchmarkSummary
     cases: list[CaseEvaluation]
     aborted_reason: str | None = None
+    prior_spent_usd: float = 0.0
+    suite_budget_usd: float | None = None
+    remaining_allowance_usd: float | None = None
 
 
 def _git_commit_all(repo_dir: Path, message: str) -> str:
@@ -435,23 +448,27 @@ def _atomic_write_text(path: Path, content: str) -> None:
 def _summarize(mode: HarnessMode, evals: list[CaseEvaluation]) -> BenchmarkSummary:
     subset = [e for e in evals if e.harness_mode == mode]
     executed = [e for e in subset if e.execution_status != "not_executed"]
+    completed = [e for e in subset if e.execution_status == "completed"]
     return BenchmarkSummary(
         harness_mode=mode,
         total_cases=len(subset),
         executed_cases=len(executed),
-        completed_count=sum(1 for e in subset if e.execution_status == "completed"),
+        completed_count=len(completed),
+        interrupted_count=sum(
+            1 for e in subset if e.execution_status in ("interrupted", "provider_outage")
+        ),
         not_executed_count=sum(1 for e in subset if e.execution_status == "not_executed"),
         provider_failure_count=sum(1 for e in subset if e.execution_status == "provider_outage"),
         budget_exhausted_count=sum(1 for e in subset if e.execution_status == "budget_exhausted"),
         infra_failure_count=sum(1 for e in subset if e.execution_status == "infra_error"),
         reproduced_count=sum(
-            1 for e in executed if e.reproduction_status == ReproductionStatus.REPRODUCED
+            1 for e in completed if e.reproduction_status == ReproductionStatus.REPRODUCED
         ),
-        verified_claimed_count=sum(1 for e in executed if e.outcome == Outcome.VERIFIED_CANDIDATE),
-        hidden_passed_count=sum(1 for e in executed if e.hidden_passed),
-        false_verified_claims=sum(1 for e in executed if e.false_verified_claim),
-        regression_count=sum(1 for e in executed if e.regression_detected),
-        useful_fallback_count=sum(1 for e in executed if e.useful_fallback),
+        verified_claimed_count=sum(1 for e in completed if e.outcome == Outcome.VERIFIED_CANDIDATE),
+        hidden_passed_count=sum(1 for e in completed if e.hidden_passed),
+        false_verified_claims=sum(1 for e in completed if e.false_verified_claim),
+        regression_count=sum(1 for e in completed if e.regression_detected),
+        useful_fallback_count=sum(1 for e in completed if e.useful_fallback),
         total_duration_seconds=round(sum(e.duration_seconds for e in subset), 3),
         total_cost_usd=round(sum(e.estimated_cost_usd for e in subset), 6),
         total_tool_calls=sum(e.tool_calls for e in subset),
@@ -465,12 +482,23 @@ def _make_comparison(
     evaluations: list[CaseEvaluation],
     *,
     aborted_reason: str | None = None,
+    prior_spent_usd: float = 0.0,
+    suite_budget_usd: float | None = None,
 ) -> BenchmarkComparison:
+    total_run_cost = round(sum(e.estimated_cost_usd for e in evaluations), 6)
+    rem = (
+        round(max(0.0, suite_budget_usd - prior_spent_usd - total_run_cost), 6)
+        if suite_budget_usd is not None
+        else None
+    )
     return BenchmarkComparison(
         three_role=_summarize("three_role", evaluations),
         single_agent=_summarize("single_agent", evaluations),
         cases=list(evaluations),
         aborted_reason=aborted_reason,
+        prior_spent_usd=round(prior_spent_usd, 6),
+        suite_budget_usd=suite_budget_usd,
+        remaining_allowance_usd=rem,
     )
 
 
@@ -509,17 +537,37 @@ def run_benchmark_suite(
     incremental_markdown_path: Path | None = None,
     stop_on_provider_outage: bool = True,
     provider_outage_threshold: int = 1,
+    suite_budget_usd: float | None = None,
+    prior_spent_usd: float = 0.0,
 ) -> BenchmarkComparison:
-    """Execute controlled cases incrementally, isolating failures and provider outages."""
+    """Execute controlled cases incrementally, isolating failures and enforcing suite budget."""
+    if prior_spent_usd < 0:
+        raise ConfigError("prior_spent_usd must be non-negative")
+    if suite_budget_usd is not None and suite_budget_usd <= 0:
+        raise ConfigError("suite_budget_usd must be positive")
+
     root = work_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     artifacts = ArtifactStore(root / "artifacts")
     evaluations: list[CaseEvaluation] = []
     aborted_reason: str | None = None
     consecutive_outages = 0
+    active_case_idx = 0
+    active_mode: HarnessMode = "three_role"
+
+    def _remaining_allowance() -> float | None:
+        if suite_budget_usd is None:
+            return None
+        spent = prior_spent_usd + sum(e.estimated_cost_usd for e in evaluations)
+        return round(suite_budget_usd - spent, 6)
 
     def _persist_incremental() -> None:
-        comp = _make_comparison(evaluations, aborted_reason=aborted_reason)
+        comp = _make_comparison(
+            evaluations,
+            aborted_reason=aborted_reason,
+            prior_spent_usd=prior_spent_usd,
+            suite_budget_usd=suite_budget_usd,
+        )
         if incremental_json_path is not None:
             _atomic_write_text(incremental_json_path, comp.model_dump_json(indent=2))
         if incremental_markdown_path is not None:
@@ -535,9 +583,21 @@ def run_benchmark_suite(
 
     try:
         for case_idx, case in enumerate(cases):
+            active_case_idx = case_idx
+            rem = _remaining_allowance()
+            if rem is not None and rem < config.budgets.max_estimated_cost_usd:
+                aborted_reason = (
+                    f"Stopped cleanly: remaining aggregate allowance (${rem:.4f}) is below "
+                    f"per-run cap (${config.budgets.max_estimated_cost_usd:.4f})."
+                )
+                _append_unexecuted_from(case_idx, skip_three_role_current=False)
+                _persist_incremental()
+                break
+
             repo_dir, buggy_sha, profile = materialize_case_repo(case, root / "repos")
             try:
                 # 1. Three-role harness
+                active_mode = "three_role"
                 t0 = time.monotonic()
                 run_id_3 = f"bench-3role-{case.case_id}"
                 try:
@@ -647,6 +707,16 @@ def run_benchmark_suite(
                     break
 
                 # 2. Single-agent baseline
+                rem_after_3 = _remaining_allowance()
+                if rem_after_3 is not None and rem_after_3 < config.budgets.max_estimated_cost_usd:
+                    aborted_reason = (
+                        f"Stopped cleanly after {case.case_id} (three_role): remaining aggregate "
+                        f"allowance (${rem_after_3:.4f}) is below per-run cap."
+                    )
+                    _append_unexecuted_from(case_idx, skip_three_role_current=True)
+                    _persist_incremental()
+                    break
+                active_mode = "single_agent"
                 t1 = time.monotonic()
                 try:
                     res_1 = run_single_agent_baseline(
@@ -752,49 +822,104 @@ def run_benchmark_suite(
                 remove_tree_force(repo_dir)
     except KeyboardInterrupt:
         aborted_reason = "Benchmark interrupted via KeyboardInterrupt; partial results preserved."
+        if active_case_idx < len(cases):
+            c = cases[active_case_idx]
+            evaluations.append(
+                CaseEvaluation(
+                    case_id=c.case_id,
+                    harness_mode=active_mode,
+                    execution_status="interrupted",
+                    outcome=Outcome.BLOCKED,
+                    reproduction_status=ReproductionStatus.NOT_REPRODUCED,
+                    hidden_passed=False,
+                    false_verified_claim=False,
+                    regression_detected=False,
+                    useful_fallback=False,
+                    duration_seconds=0.0,
+                    estimated_cost_usd=0.0,
+                    cost_estimation_status="interrupted_partial_usage_unknown",
+                    tool_calls=0,
+                    summary=aborted_reason,
+                    error_detail="KeyboardInterrupt",
+                )
+            )
+            if active_mode == "three_role":
+                _append_unexecuted_from(active_case_idx, skip_three_role_current=True)
+            else:
+                _append_unexecuted_from(active_case_idx + 1, skip_three_role_current=False)
         _persist_incremental()
         raise
 
-    return _make_comparison(evaluations, aborted_reason=aborted_reason)
+    return _make_comparison(
+        evaluations,
+        aborted_reason=aborted_reason,
+        prior_spent_usd=prior_spent_usd,
+        suite_budget_usd=suite_budget_usd,
+    )
 
 
 def render_benchmark_markdown(comparison: BenchmarkComparison) -> str:
-    """Format side-by-side benchmark results with explicit executed-case denominators."""
+    """Format side-by-side benchmark results with completed/attempted/unexecuted denominators."""
     t = comparison.three_role
     s = comparison.single_agent
-    t_denom = t.executed_cases or t.total_cases
-    s_denom = s.executed_cases or s.total_cases
-    t_fix = f"{t.hidden_passed_count}/{t_denom} ({t.verified_fix_rate:.0%})"
-    s_fix = f"{s.hidden_passed_count}/{s_denom} ({s.verified_fix_rate:.0%})"
-    t_rep = f"{t.reproduced_count}/{t_denom} ({t.reproduction_rate:.0%})"
-    s_rep = f"{s.reproduced_count}/{s_denom} ({s.reproduction_rate:.0%})"
+    t_comp_denom = t.completed_count or t.executed_cases or t.total_cases
+    s_comp_denom = s.completed_count or s.executed_cases or s.total_cases
+    t_att_denom = t.executed_cases or t.total_cases
+    s_att_denom = s.executed_cases or s.total_cases
+    t_fix = f"{t.hidden_passed_count}/{t_comp_denom} ({t.completed_verified_fix_rate:.0%})"
+    s_fix = f"{s.hidden_passed_count}/{s_comp_denom} ({s.completed_verified_fix_rate:.0%})"
+    t_fix_att = f"{t.hidden_passed_count}/{t_att_denom} ({t.verified_fix_rate:.0%})"
+    s_fix_att = f"{s.hidden_passed_count}/{s_att_denom} ({s.verified_fix_rate:.0%})"
+    t_rep = f"{t.reproduced_count}/{t_comp_denom} ({t.completed_reproduction_rate:.0%})"
+    s_rep = f"{s.reproduced_count}/{s_comp_denom} ({s.completed_reproduction_rate:.0%})"
     lines = [
         "# Orrry Synthetic Benchmark Report",
         "",
     ]
     if comparison.aborted_reason:
         lines.extend([f"**Suite status:** Aborted early — {comparison.aborted_reason}", ""])
+    if comparison.suite_budget_usd is not None:
+        lines.extend(
+            [
+                (
+                    f"**Allowance tracking:** suite_cap=${comparison.suite_budget_usd:.4f}, "
+                    f"prior_spent=${comparison.prior_spent_usd:.4f}, "
+                    f"remaining=${comparison.remaining_allowance_usd or 0.0:.4f}"
+                ),
+                "",
+            ]
+        )
     lines.extend(
         [
             "| Metric | Three-Role Harness | Single-Agent Baseline |",
             "|---|---|---|",
             (
-                f"| Executed cases | {t.executed_cases}/{t.total_cases} | "
+                f"| Completed cases | {t.completed_count}/{t.total_cases} | "
+                f"{s.completed_count}/{s.total_cases} |"
+            ),
+            (
+                f"| Attempted cases | {t.executed_cases}/{t.total_cases} | "
                 f"{s.executed_cases}/{s.total_cases} |"
             ),
-            f"| Hidden-test verified fixes | {t_fix} | {s_fix} |",
-            f"| Reproduction rate | {t_rep} | {s_rep} |",
+            (f"| Interrupted / outage runs | {t.interrupted_count} | {s.interrupted_count} |"),
             (
-                f"| False verified claims | {t.false_verified_claims}/{t_denom} | "
-                f"{s.false_verified_claims}/{s_denom} |"
+                f"| Not executed (skipped after abort) | {t.not_executed_count} | "
+                f"{s.not_executed_count} |"
+            ),
+            f"| Verified fixes (of completed) | {t_fix} | {s_fix} |",
+            f"| Verified fixes (of attempted) | {t_fix_att} | {s_fix_att} |",
+            f"| Reproduction rate (of completed) | {t_rep} | {s_rep} |",
+            (
+                f"| False verified claims | {t.false_verified_claims}/{t_comp_denom} | "
+                f"{s.false_verified_claims}/{s_comp_denom} |"
             ),
             (
-                f"| Regressions introduced | {t.regression_count}/{t_denom} | "
-                f"{s.regression_count}/{s_denom} |"
+                f"| Regressions introduced | {t.regression_count}/{t_comp_denom} | "
+                f"{s.regression_count}/{s_comp_denom} |"
             ),
             (
-                f"| Useful fallbacks | {t.useful_fallback_count}/{t_denom} | "
-                f"{s.useful_fallback_count}/{s_denom} |"
+                f"| Useful fallbacks | {t.useful_fallback_count}/{t_comp_denom} | "
+                f"{s.useful_fallback_count}/{s_comp_denom} |"
             ),
             (
                 f"| Provider outage failures | {t.provider_failure_count} | "
@@ -805,10 +930,6 @@ def render_benchmark_markdown(comparison: BenchmarkComparison) -> str:
                 f"{s.budget_exhausted_count} |"
             ),
             (f"| Infrastructure failures | {t.infra_failure_count} | {s.infra_failure_count} |"),
-            (
-                f"| Not executed (skipped after abort) | {t.not_executed_count} | "
-                f"{s.not_executed_count} |"
-            ),
             f"| Estimated cost (USD) | ${t.total_cost_usd:.6f} | ${s.total_cost_usd:.6f} |",
             f"| Total model calls | {t.total_model_calls} | {s.total_model_calls} |",
             f"| Total tool calls | {t.total_tool_calls} | {s.total_tool_calls} |",

@@ -170,6 +170,40 @@ def _validate_relative_build_path(raw_path: str, trusted_root: Path, label: str)
             raise SandboxSecurityError(f"Compose build {label} traverses symlink: {raw_path!r}")
 
 
+_DOCKERFILE_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?(?P<img>\S+)(?:\s+AS\s+(?P<alias>\S+))?",
+    re.IGNORECASE,
+)
+
+
+def _validate_dockerfile_pinned(df_path: Path, trusted_root: Path) -> None:
+    resolved_root = trusted_root.resolve()
+    resolved_df = df_path.resolve()
+    try:
+        resolved_df.relative_to(resolved_root)
+    except ValueError as exc:
+        raise SandboxSecurityError("Dockerfile escapes trusted root") from exc
+    if df_path.is_symlink() or not resolved_df.is_file():
+        raise SandboxSecurityError(f"Dockerfile must be a regular non-symlink file: {df_path}")
+
+    stages: set[str] = {"scratch"}
+    for raw_line in resolved_df.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _DOCKERFILE_FROM_RE.match(line)
+        if not m:
+            continue
+        img = m.group("img")
+        alias = m.group("alias")
+        if img not in stages and not PINNED_IMAGE_DIGEST_RE.match(img):
+            raise SandboxSecurityError(
+                f"Dockerfile FROM image must be pinned by @sha256 digest: {img!r}"
+            )
+        if alias:
+            stages.add(alias)
+
+
 def _validate_source_service(
     svc_name: str,
     svc_cfg: Any,
@@ -203,7 +237,10 @@ def _validate_source_service(
     build_cfg = svc_cfg.get("build")
     image = svc_cfg.get("image")
     if build_cfg is not None:
+        ctx = "."
+        df: str | None = None
         if isinstance(build_cfg, str):
+            ctx = build_cfg
             _validate_relative_build_path(build_cfg, trusted_root, "context")
         elif isinstance(build_cfg, dict):
             unsafe_bk = sorted(UNSAFE_BUILD_KEYS.intersection(build_cfg.keys()))
@@ -218,15 +255,19 @@ def _validate_source_service(
                 )
             ctx = str(build_cfg.get("context", "."))
             _validate_relative_build_path(ctx, trusted_root, "context")
-            df = build_cfg.get("dockerfile")
-            if df is not None:
-                _validate_relative_build_path(str(df), trusted_root, "dockerfile")
+            raw_df = build_cfg.get("dockerfile")
+            if raw_df is not None:
+                df = str(raw_df)
+                _validate_relative_build_path(df, trusted_root, "dockerfile")
             if "dockerfile_inline" in build_cfg:
                 raise SandboxSecurityError(
                     f"Compose service {svc_name!r} disallowed dockerfile_inline"
                 )
         else:
             raise SandboxSecurityError(f"Compose service {svc_name!r} has invalid build config")
+        df_candidate = trusted_root / ctx / (df or "Dockerfile")
+        if df_candidate.exists() or df_candidate.is_symlink():
+            _validate_dockerfile_pinned(df_candidate, trusted_root)
     else:
         if not isinstance(image, str) or not PINNED_IMAGE_DIGEST_RE.match(image.strip()):
             raise SandboxSecurityError(
@@ -373,12 +414,22 @@ def validate_resolved_compose_config(
             raise SandboxSecurityError(
                 f"Resolved service {svc_name!r} invalid restart {svc_cfg.get('restart')!r}"
             )
-        if "build" not in svc_cfg:
+        if "build" in svc_cfg:
+            bcfg = svc_cfg.get("build")
+            if not isinstance(bcfg, dict) or str(bcfg.get("network", "")) != "none":
+                raise SandboxSecurityError(
+                    f"Resolved service {svc_name!r} build must enforce network='none'"
+                )
+        else:
             img = str(svc_cfg.get("image", ""))
             if not PINNED_IMAGE_DIGEST_RE.match(img):
                 raise SandboxSecurityError(
                     f"Resolved service {svc_name!r} image not pinned by @sha256: {img!r}"
                 )
+        if str(svc_cfg.get("pull_policy", "")) != "never":
+            raise SandboxSecurityError(
+                f"Resolved service {svc_name!r} must enforce pull_policy='never'"
+            )
         env = svc_cfg.get("environment") or {}
         if isinstance(env, dict):
             bad_env = sorted(ALL_BLOCKED_ENV_KEYS.intersection(env.keys()))
@@ -524,6 +575,10 @@ class ComposeSandboxRunner:
                     "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG", ""),
                 },
             )
+        except subprocess.TimeoutExpired as exc:
+            raise SandboxError(
+                f"docker compose {argv[:2]} timed out after {timeout_seconds}s"
+            ) from exc
         except OSError as exc:
             raise SandboxError(f"Failed executing docker compose: {exc}") from exc
 
@@ -588,12 +643,15 @@ class ComposeSandboxRunner:
         for svc_name, svc_cfg in (source_raw.get("services") or {}).items():
             svc_ov: dict[str, Any] = {
                 "labels": dict(labels),
+                "pull_policy": "never",
                 "security_opt": ["no-new-privileges:true"],
                 "pids_limit": limits.pids_limit,
                 "mem_limit": f"{limits.memory_mb}m",
                 "cpus": limits.cpu_cores,
                 "restart": "no",
             }
+            if isinstance(svc_cfg, dict) and "build" in svc_cfg:
+                svc_ov["build"] = {"network": "none"}
             if svc_name == app_svc or (isinstance(svc_cfg, dict) and "user" in svc_cfg):
                 svc_ov["cap_drop"] = ["ALL"]
             if svc_name == app_svc and isinstance(svc_cfg, dict) and "user" not in svc_cfg:
@@ -953,7 +1011,7 @@ class ComposeSandboxRunner:
             )
             if has_build:
                 build_proc = self._run_compose(
-                    ["build", "--pull=never", "--network=none"],
+                    ["build"],
                     project_name=stack.project_name,
                     project_dir=Path(stack.workspace_dir),
                     compose_file=Path(stack.compose_file),
@@ -1105,6 +1163,19 @@ class ComposeSandboxRunner:
             max_output_bytes=max_output_bytes,
         )
 
+    def is_stack_running(self, stack: PreparedComposeStack) -> bool:
+        """Return True if the stack's application service container is running."""
+        proc = self._run_compose(
+            ["ps", "--status", "running", "-q", stack.application_service],
+            project_name=stack.project_name,
+            project_dir=Path(stack.runtime_dir),
+            compose_file=Path(stack.compose_file),
+            override_file=Path(stack.override_file),
+            env_file=Path(stack.env_file),
+            timeout_seconds=15,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+
     def down_stack(self, stack: PreparedComposeStack, *, best_effort: bool = False) -> None:
         """Tear down Compose stack containers, networks, and mutable volumes."""
         proc = self._run_compose(
@@ -1213,6 +1284,16 @@ class ComposeSandboxRunner:
                         f"Failed removing volumes for {project_name}: {proc.stderr.strip()}"
                     )
                 removed.extend(volumes)
+        img_proc = self._docker_runner._run_docker_cli(
+            ["images", "--filter", f"reference={project_name}-*", "-q"], timeout_seconds=15
+        )
+        if img_proc.returncode == 0:
+            built_ids = [line.strip() for line in img_proc.stdout.splitlines() if line.strip()]
+            if built_ids:
+                self._docker_runner._run_docker_cli(
+                    ["image", "rm", "-f", *built_ids], timeout_seconds=30
+                )
+                removed.extend(built_ids)
         return removed
 
     def cleanup_compose_projects(

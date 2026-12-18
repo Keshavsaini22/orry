@@ -228,6 +228,7 @@ def test_validate_resolved_compose_config_enforces_isolation(tmp_path: Path) -> 
         "services": {
             "app": {
                 "image": PINNED_NODE,
+                "pull_policy": "never",
                 "volumes": [{"type": "bind", "source": str(ws), "target": "/workspace"}],
             }
         },

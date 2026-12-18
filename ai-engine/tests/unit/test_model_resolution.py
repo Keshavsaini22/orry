@@ -19,6 +19,7 @@ def test_resolve_chat_model_google_genai_uses_api_key_env_var(
         temperature=0.0,
         max_tokens=2048,
         timeout_seconds=60,
+        max_retries=3,
         api_key_env_var="GEMINI_API_KEY",
     )
 
@@ -26,6 +27,7 @@ def test_resolve_chat_model_google_genai_uses_api_key_env_var(
     assert isinstance(model, ChatGoogleGenerativeAI)
     assert model.model == "gemini-2.5-flash"
     assert model.max_output_tokens == 2048
+    assert getattr(model, "max_retries", 0) == 0
 
     agent = create_structured_agent(
         name="investigation_agent",

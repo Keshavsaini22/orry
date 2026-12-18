@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 import yaml
 from langchain_core.language_models import BaseChatModel
@@ -20,16 +21,23 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 
-from orrry.app.worker_supervisor import WorkerSupervisor
+from orrry.app import JobService, WorkerSupervisor
 from orrry.config import (
     BudgetConfig,
     ComposeProfileConfig,
     ComposeReadinessCheck,
     EngineConfig,
     RepositoryProfile,
+    SchedulerConfig,
 )
-from orrry.domain import JobRecord, JobStatus, Outcome, RunRequest
-from orrry.storage import ArtifactStore
+from orrry.domain import JobRecord, JobStatus, Outcome, RunRequest, RunStatus
+from orrry.storage import (
+    ArtifactStore,
+    PostgresJobRepository,
+    PostgresRunRepository,
+    connect_postgres_dict_rows,
+    setup_database,
+)
 from orrry.workflow import WorkflowDependencies, run_bugfix_workflow
 from orrry.workspace import (
     ComposeSandboxRunner,
@@ -592,4 +600,374 @@ def test_compose_readiness_failure_and_crash_missing_workspace_recovery() -> Non
         compose_runner.cleanup_orphans("run-ready-fail", generation=1)
         compose_runner.cleanup_orphans("run-crash", generation=1)
         compose_runner.cleanup_orphans("run-sib", generation=1)
+        remove_tree_force(work)
+
+
+def build_compose_scripted_model(_config: EngineConfig) -> BaseChatModel:
+    """Picklable module-level scripted model for live scheduled Compose E2E tests."""
+    step = {"inv_turn": 0}
+
+    def _handler(messages: list[BaseMessage]) -> AIMessage:
+        first_user = str(messages[1].content) if len(messages) > 1 else ""
+        if "Independently review" in first_user:
+            cand_hash = ""
+            for msg in messages:
+                for line in str(msg.content).splitlines():
+                    if line.startswith("Exact candidate_hash to include in ReviewReport: "):
+                        cand_hash = line.split(": ", 1)[1].strip()
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "ReviewReport",
+                        "args": {
+                            "verdict": "APPROVED",
+                            "candidate_hash": cand_hash,
+                            "summary": "Scheduled Compose fix verified cleanly.",
+                            "findings": [],
+                        },
+                        "id": "rev-sched",
+                    }
+                ],
+            )
+        if "Implement the smallest" in first_user:
+            if len(messages) == 2:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "apply_patch",
+                            "args": {
+                                "relative_path": "src/booking.mjs",
+                                "old_text": "if (available <= 0) {",
+                                "new_text": "if (available < Number(requested)) {",
+                            },
+                            "id": "patch-sched",
+                        }
+                    ],
+                )
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "ImplementationOutput",
+                        "args": {
+                            "plan_summary": "Compare available against requested",
+                            "change_summary": "Fixed overbooking guard in src/booking.mjs",
+                            "modified_files": ["src/booking.mjs"],
+                        },
+                        "id": "impl-sched",
+                    }
+                ],
+            )
+        if step["inv_turn"] == 0:
+            step["inv_turn"] = 1
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "write_reproduction",
+                        "args": {
+                            "relative_path": "tests/repro.test.mjs",
+                            "content": REPRO_TEST_JS,
+                        },
+                        "id": "wr-sched",
+                    }
+                ],
+            )
+        if step["inv_turn"] == 1:
+            step["inv_turn"] = 2
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "run_reproduction",
+                        "args": {"test_path": "tests/repro.test.mjs"},
+                        "id": "rr-sched",
+                    }
+                ],
+            )
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "InvestigationOutput",
+                    "args": {
+                        "summary": "Overbooking occurs because available <= 0 ignores requested.",
+                        "root_cause": "Wrong threshold in reserveSeats",
+                        "reproduction_test_path": "tests/repro.test.mjs",
+                    },
+                    "id": "inv-sched",
+                }
+            ],
+        )
+
+    return _ComposeScriptedModel(handler=_handler)
+
+
+def test_compose_offline_build_and_stack_reuse_boundaries() -> None:
+    _require_compose_live()
+    TEST_WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="compose_build_", dir=TEST_WORKSPACE_ROOT))
+    artifacts_dir = work / "artifacts"
+    docker_runner = DockerSandboxRunner(artifacts_root=artifacts_dir)
+    compose_runner = ComposeSandboxRunner(artifacts_root=artifacts_dir)
+
+    try:
+        # 1a. Unpinned Dockerfile FROM tag rejected statically before build.
+        ws_unpinned = work / "ws-unpinned"
+        shutil.copytree(FIXTURE_DIR, ws_unpinned)
+        (ws_unpinned / "Dockerfile").write_text("FROM node:22-alpine\nRUN echo bad\n")
+        (ws_unpinned / "docker-compose.orrry.yml").write_text(
+            """
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "1000:1000"
+    working_dir: /workspace
+    command: ["node", "-e", "setInterval(()=>{}, 30000)"]
+    volumes:
+      - "${ORRRY_WORKSPACE_DIR}:/workspace"
+networks:
+  default:
+    internal: true
+""",
+            encoding="utf-8",
+        )
+        build_prof = RepositoryProfile(
+            repository_id="compose-build-test",
+            remote="https://gitlab.example.com/team/compose-build-test.git",
+            base_branch="main",
+            runtime_image=PINNED_NODE,
+            checks=[{"name": "check-built", "argv": ["cat", "/tmp/built.txt"]}],
+            reproduction_runner=["node", "--test"],
+            allowed_write_paths=["src", "tests"],
+            sandbox_mode="compose",
+            compose=ComposeProfileConfig(
+                compose_file="docker-compose.orrry.yml",
+                application_service="app",
+            ),
+        )
+        with pytest.raises(SandboxSecurityError, match="pinned by @sha256"):
+            compose_runner.prepare_stack(
+                run_id="run-unpinned-df",
+                generation=1,
+                role="candidate",
+                workspace_dir=ws_unpinned,
+                runtime_dir=work / "rt-unpinned",
+                profile=build_prof,
+                trusted_compose_roots=[ws_unpinned],
+            )
+
+        # 1b. Pinned Dockerfile attempting build network egress fails under network: none.
+        ws_egress_build = work / "ws-egress-build"
+        shutil.copytree(ws_unpinned, ws_egress_build)
+        (ws_egress_build / "Dockerfile").write_text(
+            f"FROM {PINNED_NODE}\n"
+            "RUN node -e \"const n=require('net');"
+            "const s=n.createConnection({host:'1.1.1.1',port:80});"
+            "s.setTimeout(1500,()=>process.exit(2));"
+            "s.on('error',()=>process.exit(3));\"\n",
+            encoding="utf-8",
+        )
+        st_egress = compose_runner.prepare_stack(
+            run_id="run-egress-df",
+            generation=1,
+            role="candidate",
+            workspace_dir=ws_egress_build,
+            runtime_dir=work / "rt-egress",
+            profile=build_prof,
+            trusted_compose_roots=[ws_egress_build],
+        )
+        with pytest.raises(SandboxError, match="build failed"):
+            compose_runner.up_and_bootstrap(st_egress, profile=build_prof)
+        compose_runner.verify_no_orphans("run-egress-df", generation=1)
+
+        # 1c. Offline pinned Dockerfile builds cleanly, runs, and tears down built image/resources.
+        ws_ok_build = work / "ws-ok-build"
+        shutil.copytree(ws_unpinned, ws_ok_build)
+        (ws_ok_build / "Dockerfile").write_text(
+            f"FROM {PINNED_NODE}\nRUN echo offline-built-ok > /tmp/built.txt\n",
+            encoding="utf-8",
+        )
+        out_ok = docker_runner.run_profile_check(
+            run_id="run-ok-df",
+            role="candidate",
+            workspace_dir=ws_ok_build,
+            profile=build_prof,
+            check_name="check-built",
+            read_only_workspace=True,
+            generation=1,
+        )
+        assert out_ok.exit_code == 0
+        assert "offline-built-ok" in out_ok.stdout
+        docker_runner.verify_no_orphans("run-ok-df", generation=1)
+
+        # 2. Investigation reuse vs verification clean-boundary eviction.
+        ws_reuse = work / "ws-reuse"
+        shutil.copytree(FIXTURE_DIR, ws_reuse)
+        reuse_prof = _compose_profile()
+        out1 = docker_runner.execute_in_container(
+            run_id="run-reuse",
+            role="reproduction",
+            workspace_dir=ws_reuse,
+            command_argv=[
+                "node",
+                "-e",
+                (
+                    "import('./src/pg_client.mjs').then(({getPgConfigFromEnv, pgQuery}) => "
+                    "pgQuery({...getPgConfigFromEnv(), "
+                    "sql: 'UPDATE inventory SET available = 42 WHERE id = 1;'}))"
+                ),
+            ],
+            profile=reuse_prof,
+            read_only_workspace=False,
+            generation=1,
+            reuse_compose_stack=True,
+        )
+        assert out1.exit_code == 0
+        # Second call reuses the SAME warm stack and sees stateful UPDATE available=42!
+        out2 = docker_runner.execute_in_container(
+            run_id="run-reuse",
+            role="reproduction",
+            workspace_dir=ws_reuse,
+            command_argv=[
+                "node",
+                "-e",
+                (
+                    "import('./src/pg_client.mjs').then(async ({getPgConfigFromEnv, pgQuery}) => {"
+                    " const r = await pgQuery({...getPgConfigFromEnv(), "
+                    "sql: 'SELECT available FROM inventory WHERE id = 1;'});"
+                    " console.log('REUSED=' + r.rows[0].available); })"
+                ),
+            ],
+            profile=reuse_prof,
+            read_only_workspace=False,
+            generation=1,
+            reuse_compose_stack=True,
+        )
+        assert out2.exit_code == 0
+        assert "REUSED=42" in out2.stdout
+
+        # Verification call (reuse_compose_stack=False) evicts reused stack and uses fresh DB.
+        out3 = docker_runner.execute_in_container(
+            run_id="run-reuse",
+            role="baseline",
+            workspace_dir=ws_reuse,
+            command_argv=[
+                "node",
+                "-e",
+                (
+                    "import('./src/pg_client.mjs').then(async ({getPgConfigFromEnv, pgQuery}) => {"
+                    " const r = await pgQuery({...getPgConfigFromEnv(), "
+                    "sql: 'SELECT available FROM inventory WHERE id = 1;'});"
+                    " console.log('FRESH=' + r.rows[0].available); })"
+                ),
+            ],
+            profile=reuse_prof,
+            read_only_workspace=True,
+            generation=1,
+            reuse_compose_stack=False,
+        )
+        assert out3.exit_code == 0
+        assert "FRESH=3" in out3.stdout
+        docker_runner.verify_no_orphans("run-reuse", generation=1)
+    finally:
+        docker_runner.cleanup_orphans("run-egress-df", generation=1)
+        docker_runner.cleanup_orphans("run-ok-df", generation=1)
+        docker_runner.cleanup_orphans("run-reuse", generation=1)
+        remove_tree_force(work)
+
+
+def test_compose_scheduled_e2e_worker_supervisor_with_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _require_compose_live()
+    dsn = os.environ.get(
+        "ORRRY_TEST_DATABASE_DSN",
+        "postgresql://orrry:orrry_local_dev@localhost:5433/orrry",
+    )
+    try:
+        with connect_postgres_dict_rows(dsn) as conn:
+            conn.execute("SELECT 1")
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL unavailable at {dsn}: {exc}")
+
+    TEST_WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="compose_sched_", dir=TEST_WORKSPACE_ROOT))
+    repo = _create_compose_repo(work)
+    profiles_dir = work / "profiles"
+    profiles_dir.mkdir()
+    profile = _compose_profile()
+    (profiles_dir / f"{profile.repository_id}.yaml").write_text(
+        yaml.safe_dump(profile.model_dump(mode="json")), encoding="utf-8"
+    )
+    skills_dir = Path(__file__).resolve().parents[2] / "skills"
+    migrations_dir = Path(__file__).resolve().parents[2] / "migrations"
+    cfg = EngineConfig(
+        artifacts_dir=work / "artifacts",
+        workspaces_dir=work / "workspaces",
+        profiles_dir=profiles_dir,
+        skills_dir=skills_dir,
+        migrations_dir=migrations_dir,
+        budgets=BudgetConfig(max_active_minutes=5, max_tool_calls=40, max_fix_attempts=2),
+        scheduler=SchedulerConfig(
+            concurrency=1,
+            poll_interval_seconds=0.3,
+            lease_seconds=30,
+            heartbeat_interval_seconds=5,
+            require_verified_containment_for_recovery=False,
+        ),
+    )
+    monkeypatch.setenv("ORRRY_DATABASE_DSN", dsn)
+    run_id = f"run-compose-sched-{os.getpid()}"
+
+    try:
+        setup_database(dsn, cfg.migrations_dir)
+        req = RunRequest(
+            run_id=run_id,
+            repository_id=profile.repository_id,
+            issue={
+                "id": "ISSUE-SCHED-1",
+                "title": "Overbooking in scheduled compose worker",
+                "description": "Booking 5 seats when 3 available succeeds.",
+            },
+        )
+        submission = JobService(cfg).submit(req)
+        assert submission.created is True
+        assert submission.job.status == JobStatus.PENDING
+
+        with WorkerSupervisor(
+            cfg,
+            allow_local_remote=True,
+            remote_override=f"file://{repo}",
+            prefer_systemd_scope=False,
+            model_factory=build_compose_scripted_model,
+        ) as sup:
+            sup.run_until_idle(poll_interval_seconds=0.3, timeout_seconds=180.0)
+
+        with connect_postgres_dict_rows(dsn) as conn:
+            job = PostgresJobRepository(conn).get_job(run_id)
+            run_rec = PostgresRunRepository(conn).get_run(run_id)
+        assert job.status == JobStatus.COMPLETED
+        assert job.execution_generation == 1
+        assert run_rec.status == RunStatus.COMPLETED
+        assert run_rec.outcome == Outcome.VERIFIED_CANDIDATE
+        assert run_rec.result_ref is not None
+        result_file = cfg.artifacts_dir / run_id / run_rec.result_ref
+        assert result_file.is_file()
+        DockerSandboxRunner(artifacts_root=cfg.artifacts_dir).verify_no_orphans(
+            run_id, generation=1
+        )
+    finally:
+        DockerSandboxRunner(artifacts_root=cfg.artifacts_dir).cleanup_orphans(run_id, generation=1)
+        try:
+            with psycopg.connect(dsn) as conn:
+                conn.execute("DELETE FROM jobs WHERE run_id = %s", (run_id,))
+                conn.execute("DELETE FROM runs WHERE run_id = %s", (run_id,))
+                conn.commit()
+        except Exception:
+            pass
         remove_tree_force(work)

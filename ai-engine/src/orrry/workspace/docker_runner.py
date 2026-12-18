@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Iterable, Mapping
@@ -105,6 +106,32 @@ class DockerSandboxRunner:
         self._uid_gid = _validate_uid_gid(raw_uid_gid)
         self._artifacts_root = artifacts_root.resolve() if artifacts_root is not None else None
         self._compose_trusted_roots: list[Path] = [Path(p).resolve() for p in compose_trusted_roots]
+        self._reused_lock = threading.Lock()
+        self._reused_compose_stacks: dict[
+            tuple[str, int, str, str, bool], tuple[Any, Any, Path]
+        ] = {}
+
+    def teardown_reused_stacks(
+        self,
+        run_id: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> None:
+        """Tear down any warm interactive Compose stacks matching (run_id, generation)."""
+        import shutil
+
+        with self._reused_lock:
+            keys = [
+                k
+                for k in self._reused_compose_stacks
+                if (run_id is None or k[0] == run_id) and (generation is None or k[1] == generation)
+            ]
+            items = [(k, self._reused_compose_stacks.pop(k)) for k in keys]
+        for _k, (compose, stack, rt_dir) in items:
+            try:
+                compose.down_stack(stack, best_effort=True)
+            finally:
+                shutil.rmtree(rt_dir, ignore_errors=True)
 
     def bind_compose_context(
         self,
@@ -249,6 +276,7 @@ class DockerSandboxRunner:
         generation: int | None = None,
     ) -> list[str]:
         """Force-remove managed containers, networks, and Compose project resources."""
+        self.teardown_reused_stacks(run_id, generation=generation)
         removed: list[str] = []
         query_kwargs: dict[str, Any] = {"run_id": run_id}
         if generation is not None:
@@ -407,11 +435,34 @@ class DockerSandboxRunner:
         secrets_to_redact: Iterable[str],
         max_output_bytes: int,
         generation: int | None,
+        reuse_compose_stack: bool = False,
     ) -> CommandOutput:
         import shutil
 
         compose = self._compose_runner()
         ws_resolved = workspace_dir.resolve()
+        safe_gen = _validate_generation(generation) or 1
+        key = (run_id, safe_gen, role, str(ws_resolved), bool(read_only_workspace))
+
+        if reuse_compose_stack and extra_env is None:
+            with self._reused_lock:
+                cached = self._reused_compose_stacks.get(key)
+            if cached is not None:
+                c_runner, c_stack, _c_rt = cached
+                if c_runner.is_stack_running(c_stack):
+                    return c_runner.exec_in_application(
+                        c_stack,
+                        command_argv=command_argv,
+                        profile=profile,
+                        timeout_seconds=timeout_seconds,
+                        secrets_to_redact=secrets_to_redact,
+                        max_output_bytes=max_output_bytes,
+                    )
+
+        # Verification boundaries (reuse=False) and role transitions evict prior warm stacks
+        # so fresh verification sees clean state and host RAM stays bounded (<=1 active stack).
+        self.teardown_reused_stacks(run_id, generation=safe_gen)
+
         trusted_roots: list[Path] = list(self._compose_trusted_roots)
         sibling_baseline = ws_resolved.parent / "baseline"
         if sibling_baseline.is_dir() and sibling_baseline not in trusted_roots:
@@ -419,7 +470,6 @@ class DockerSandboxRunner:
         if ws_resolved not in trusted_roots:
             trusted_roots.append(ws_resolved)
 
-        safe_gen = _validate_generation(generation) or 1
         rt_dir = (
             self._artifacts_root
             / run_id
@@ -441,6 +491,30 @@ class DockerSandboxRunner:
             read_only_workspace=read_only_workspace,
             extra_env=extra_env,
         )
+        if reuse_compose_stack and extra_env is None:
+            try:
+                compose.up_and_bootstrap(
+                    stack,
+                    profile=profile,
+                    include_setup=True,
+                    secrets_to_redact=secrets_to_redact,
+                    max_output_bytes=max_output_bytes,
+                )
+            except Exception:
+                compose.down_stack(stack, best_effort=True)
+                shutil.rmtree(rt_dir, ignore_errors=True)
+                raise
+            with self._reused_lock:
+                self._reused_compose_stacks[key] = (compose, stack, rt_dir)
+            return compose.exec_in_application(
+                stack,
+                command_argv=command_argv,
+                profile=profile,
+                timeout_seconds=timeout_seconds,
+                secrets_to_redact=secrets_to_redact,
+                max_output_bytes=max_output_bytes,
+            )
+
         try:
             compose.up_and_bootstrap(
                 stack,
@@ -479,6 +553,7 @@ class DockerSandboxRunner:
         secrets_to_redact: Iterable[str] = (),
         max_output_bytes: int = 65536,
         generation: int | None = None,
+        reuse_compose_stack: bool = False,
     ) -> CommandOutput:
         """Execute a command inside a hardened disposable container or Compose stack."""
         if profile.sandbox_mode == "compose":
@@ -494,6 +569,7 @@ class DockerSandboxRunner:
                 secrets_to_redact=secrets_to_redact,
                 max_output_bytes=max_output_bytes,
                 generation=generation,
+                reuse_compose_stack=reuse_compose_stack,
             )
         safe_run = validate_safe_identifier(run_id, "run_id")
         safe_gen = _validate_generation(generation)
@@ -577,6 +653,7 @@ class DockerSandboxRunner:
         secrets_to_redact: Iterable[str] = (),
         max_output_bytes: int = 65536,
         generation: int | None = None,
+        reuse_compose_stack: bool = False,
     ) -> CommandOutput:
         """Run a trusted check defined in RepositoryProfile (no arbitrary shell)."""
         check: CheckConfig | None = next(
@@ -605,4 +682,6 @@ class DockerSandboxRunner:
         }
         if generation is not None:
             exec_kwargs["generation"] = generation
+        if profile.sandbox_mode == "compose":
+            exec_kwargs["reuse_compose_stack"] = reuse_compose_stack
         return self.execute_in_container(**exec_kwargs)
